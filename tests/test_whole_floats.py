@@ -7,8 +7,9 @@ an `expect` with the version they saw writes, a stale one is refused with change
 facts named, and an outcome's correction references are recorded — not a refusal of the argument's shape that leaves
 the agent unable to write safely at all.
 
-The last two tests are guards, and pass on the code before the fix by design: a number that is not whole, or too large
-for a double to name one integer, is still not an id."""
+The refusal tests for `expect` and `from` are guards that also pass on the code before the whole-float fix: a number
+that is not whole, or too large for a double to name one integer, is still not an id. A `fact_id` like that went
+through int() and named fact #1 (memory_forget deleted it); the fact_id tests at the end hold that it no longer does."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -89,3 +90,24 @@ def test_a_float_too_large_to_name_one_id_is_refused_as_an_id(mcp):
     keep = add(mcp, "Lena lives in Lisbon")
     answer, is_error = mcp.call("memory_merge", fact_id=keep, **{"from": [1e20]})
     assert is_error and "'from'" in answer["error"], answer
+
+
+@pytest.mark.parametrize("given", [1.7, True, 1e20, 10 ** 30, "0_1", "١"])
+def test_a_fact_id_that_is_not_one_integer_names_no_fact(mcp, home, given):
+    """`fact_id: 1.7`, `true`, "0_1" or "١" (an Arabic-Indic one) went through int() and acted on fact #1 —
+    memory_forget included, so a malformed id deleted a fact nobody named; 1e20 and 10**30 failed with SQLite's
+    OverflowError. They are refused now, and the fact stays."""
+    fact_id = add(mcp, "Lena lives in Lisbon")
+    assert fact_id == 1
+    answer, is_error = mcp.call("memory_forget", fact_id=given)
+    assert is_error and "fact_id must be an integer" in answer["error"], answer
+    assert store_row(home, fact_id)[0] == "Lena lives in Lisbon"
+
+
+@pytest.mark.parametrize("form", [float, str, lambda i: f" {i} "])
+def test_a_fact_id_sent_as_a_whole_float_or_digits_is_the_fact(mcp, home, form):
+    """Guards: 3.0 (made an int at the entry) and a string of the digits 0-9, as models send it, still name the fact."""
+    fact_id = add(mcp, "Lena lives in Lisbon")
+    answer, is_error = mcp.call("memory_forget", fact_id=form(fact_id))
+    assert not is_error, answer
+    assert store_row(home, fact_id) is None
