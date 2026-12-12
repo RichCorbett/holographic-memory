@@ -206,6 +206,7 @@ NAMES = [s["name"] for s in SCHEMAS]
 for _schema in SCHEMAS:
     _schema["inputSchema"]["additionalProperties"] = False
 KNOWN = {s["name"]: frozenset(s["inputSchema"].get("properties", {})) for s in SCHEMAS}
+INPUTS = {s["name"]: s["inputSchema"] for s in SCHEMAS}
 JOURNAL = "memory_experience"  # listed only with experience on
 
 
@@ -317,6 +318,27 @@ def join_tags(tags: str | None, words: list[str]) -> str:
     return (base + "\n" if base else "") + _KW_MARK + ", ".join(words)
 
 
+def _whole(value, schema: dict):
+    """*value* with each whole float the schema types "integer" made an int, everything else as given. An MCP host may
+    send 3 as 3.0 — Antigravity reportedly does (it passes arguments through a protobuf Struct, where every number is
+    a double; Agents' Memory Ledger documents it) — and an `expect` version id, a merge's `from` id or a
+    `correction_refs` pair was then refused as the wrong shape. A fraction, NaN, infinity, a bool, or a float beyond
+    2**53 (where a double no longer names one integer) is left as given: those ids then get their tool's own refusal,
+    while a top-level fact_id or limit goes through int() as before. A `from` given as one id rather than a list is
+    read with its item schema, as memory_merge reads it."""
+    kind = schema.get("type")
+    if kind == "integer":
+        whole = isinstance(value, float) and value.is_integer() and abs(value) <= 2 ** 53
+        return int(value) if whole else value
+    if kind == "array":
+        items = schema.get("items", {})
+        return [_whole(v, items) for v in value] if isinstance(value, list) else _whole(value, items)
+    if kind == "object" and isinstance(value, dict):
+        props, extra = schema.get("properties", {}), schema.get("additionalProperties")
+        return {k: _whole(v, props.get(k, extra if isinstance(extra, dict) else {})) for k, v in value.items()}
+    return value
+
+
 def _clean(value):
     """JSON-safe: vectors (bytes) out, everything else as is or as text."""
     if isinstance(value, dict):
@@ -357,7 +379,7 @@ class Tools:
             return {"error": f"{name} has no argument {', '.join(repr(k) for k in unknown)}; nothing was changed. "
                              f"It takes: {', '.join(sorted(KNOWN[name])) or 'none'}"}, True
         try:
-            return _clean(handler(self._days(args))), False
+            return _clean(handler(self._days(_whole(args, INPUTS[name])))), False
         except Refusal as exc:
             return {"error": str(exc)}, True
         except NotFound as exc:
