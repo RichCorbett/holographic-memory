@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from . import journal
 from .memory import Context, Memory
@@ -322,13 +323,13 @@ def _whole(value, schema: dict):
     """*value* with each whole float the schema types "integer" made an int, everything else as given. An MCP host may
     send 3 as 3.0 — Antigravity reportedly does (it passes arguments through a protobuf Struct, where every number is
     a double; Agents' Memory Ledger documents it) — and an `expect` version id, a merge's `from` id or a
-    `correction_refs` pair was then refused as the wrong shape. A fraction, NaN, infinity, a bool, or a float beyond
-    2**53 (where a double no longer names one integer) is left as given: those ids then get their tool's own refusal,
-    while a top-level fact_id or limit goes through int() as before. A `from` given as one id rather than a list is
-    read with its item schema, as memory_merge reads it."""
+    `correction_refs` pair was then refused as the wrong shape. A fraction, NaN, infinity, a bool, or a float from
+    2**53 up (where a double no longer names one integer: 2**53 + 1 arrives as 2**53) is left as given: those ids then
+    get their tool's own refusal (a top-level fact_id is refused by _fact), while limit goes through int() as before.
+    A `from` given as one id rather than a list is read with its item schema, as memory_merge reads it."""
     kind = schema.get("type")
     if kind == "integer":
-        whole = isinstance(value, float) and value.is_integer() and abs(value) <= 2 ** 53
+        whole = isinstance(value, float) and value.is_integer() and abs(value) < 2 ** 53
         return int(value) if whole else value
     if kind == "array":
         items = schema.get("items", {})
@@ -448,10 +449,16 @@ class Tools:
         return self.store.expecting(expect, bring_back=bring_back, resume=a.get("resume") is True)
 
     def _fact(self, a: dict) -> int:
-        try:
-            return int(a["fact_id"])
-        except (TypeError, ValueError):
-            raise Refusal("fact_id must be an integer") from None
+        """*a*'s fact_id: an integer SQLite can hold, or a string of the digits 0-9 ("12", as models send it). int() on
+        anything else named a fact nobody wrote — 1.7 and true were #1, "0_1" and "١" were #1 too, "1_0" was #10 — and
+        memory_forget deleted it; a number past SQLite's range failed with OverflowError. A whole float was already
+        made an int by _whole; a float left (1.7, NaN, from 2**53 up), a bool or any other string is refused."""
+        given = a["fact_id"]
+        if isinstance(given, str) and re.fullmatch(r"\s*[0-9]+\s*", given):
+            given = int(given)
+        if type(given) is not int or not -2 ** 63 <= given < 2 ** 63:
+            raise Refusal("fact_id must be an integer")
+        return given
 
     def _screen(self, text: str, what: str, person: bool = False) -> None:
         problem = write_problem(text, person)
