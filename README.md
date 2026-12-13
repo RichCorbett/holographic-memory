@@ -218,7 +218,10 @@ not saying the fact is true. The full rules are in [`docs/bridge.md`](docs/bridg
    those facts are asked again later. A fact that came over the bridge is never offered back to the side it came
    from. *send*: which facts of this memory may go to Hermes; *move*: which facts Hermes sent may move from the
    bridge's inbox into this memory. A fact from Hermes waits in the inbox (no recall reads it) and is asked about no
-   earlier than 7 days after it arrived (`move_after_days` in the pair's file).
+   earlier than 7 days after it arrived (`move_after_days` in the pair's file). `holomem bridge inbox <pair>` lists
+   what waits there (number, text, when it arrived); `holomem bridge forget <pair> N…` forgets those facts, and the
+   next `sync` forgets them on the Hermes side too. A fact already moved into this memory is forgotten here, as any
+   other (`memory_forget`).
 5. `holomem bridge status <pair>` says what the last runs left (questions, forgets waiting); `holomem bridge check
    <pair>` shows every store of the pair — role, versions, identity, links, the topics you excluded — reading only.
 6. A run that cannot decide on its own asks you: `status` lists each question as `#N kind` with its choices, and

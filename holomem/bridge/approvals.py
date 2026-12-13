@@ -508,6 +508,77 @@ def undo(name: str, batch_id: str, numbers=()) -> dict:
     return {"pair": name, "batch_id": str(batch_id), "excluded_lifted": kept, "rules_lifted": rules}
 
 
+# -- the inbox: what the other side sent, and the owner's forget (12.1, 13) -------------------------------------------
+
+INBOX_NOTICE = ("The texts of the inbox now enter the context of the model that runs this session (its provider) and "
+                "the history of this session. Tell the person so, in their language, before the texts.")
+
+
+def _inbox(name: str) -> tuple[dict, dict]:
+    """(pair, row) of the pair's inbox: holomem's receiving store (one per pair, `<home>/bridge/<pair>/inbox.db`).
+    Refusal `no_inbox` for a pair that only sends from this computer."""
+    pair = _pair(name)
+    rows = [s for s in pair["stores"] if s["side"] == "holomem" and s["role"] == "receiver"]
+    if not rows:
+        raise Refusal("no_inbox")
+    return pair, rows[0]
+
+
+def inbox(name: str) -> dict:
+    """Read only: every fact the inbox holds — `id` (its number in the inbox, what `forget` takes), `text`, `arrived`
+    (UTC, its first `add` / `link` receipt). A fact moved on into the main store is no longer here (13). The owner's
+    own look at what the other side sent; nothing else reads the inbox (2.3)."""
+    pair, row = _inbox(name)
+    found = _probe(pair, row)
+    facts = []
+    if found is not None:
+        store = endpoint._reader(Path(row["path"]))
+        try:
+            for fact_id, text in store.read("SELECT fact_id, content FROM facts ORDER BY fact_id"):
+                facts.append({"id": int(fact_id), "text": text, "arrived": _arrived(store, name, int(fact_id))})
+        finally:
+            store.close()
+    return {"pair": name, "store": row["label"], "facts": facts, "notice": INBOX_NOTICE,
+            "forget_with": f"holomem bridge forget {name} ID [ID ...]"}
+
+
+def forget(name: str, ids) -> dict:
+    """The owner forgets inbox facts by their numbers (`inbox`): the store's own forget, its tombstone and the rewrite
+    of its file; the next `sync` carries each forget to the side the fact came from (12.1). Answers numbers only:
+    `forgotten`, `already` (forgotten before: the file rewrite is tried again), `moved` (moved on into the main store
+    by a promote — nothing done here: it is forgotten in the main store, where the link now points, 13),
+    `not_found`, and `file_rewrite_pending` (another process held the file: running the command again finishes it).
+    Refusal `bad_request` without a number, `no_inbox` for a pair that only sends."""
+    from ..engine.history import NotFound
+
+    ids = sorted({int(i) for i in ids})
+    if not ids:
+        raise Refusal("bad_request")
+    pair, row = _inbox(name)
+    found = _probe(pair, row)
+    done: dict = {"forgotten": [], "already": [], "moved": [], "not_found": [], "file_rewrite_pending": []}
+    if found is None:
+        done["not_found"] = ids
+    else:
+        store = endpoint._writer(Path(row["path"]), found["hrr_dim"], quarantine=True)
+        try:
+            for fact_id in ids:
+                if bs._moved(store, fact_id):
+                    done["moved"].append(fact_id)
+                    continue
+                try:
+                    result = store.forget_fact(fact_id)
+                except NotFound:
+                    done["not_found"].append(fact_id)
+                    continue
+                done["already" if result.get("already") else "forgotten"].append(fact_id)
+                if result.get("scrub") != "done":
+                    done["file_rewrite_pending"].append(fact_id)
+        finally:
+            store.close()
+    return {"pair": name, **done, "carried_by": f"holomem bridge sync {name}"}
+
+
 def _parse_answer(words: list[str]) -> dict:
     """`all` | `all_but N…` | `none` | `never entity [NAME…]` | `never category [NAME…]` → resolve's arguments."""
     head, rest = words[0].replace("-", "_").lower(), words[1:]
@@ -526,7 +597,7 @@ def _parse_answer(words: list[str]) -> dict:
 
 
 def main(args) -> int:
-    """`holomem bridge candidates|show|exclude|undo|resolve`: JSON (or for candidates without --json, counts) on stdout as UTF-8
+    """`holomem bridge candidates|show|exclude|undo|resolve|inbox|forget`: JSON (or for candidates without --json, counts) on stdout as UTF-8
     bytes; a refusal is one line `pair <name>: <code>`, exit 2; a store that cannot be read or written just now, exit
     3. Never a message of an exception: it may quote a value."""
     out = sys.stdout.buffer
@@ -544,6 +615,10 @@ def main(args) -> int:
             text = json.dumps(exclude(args.pair, args.batch_id, args.numbers), ensure_ascii=False) + "\n"
         elif args.bridge_command == "undo":
             text = json.dumps(undo(args.pair, args.batch_id, args.numbers), ensure_ascii=False) + "\n"
+        elif args.bridge_command == "inbox":
+            text = json.dumps(inbox(args.pair), ensure_ascii=False, indent=1) + "\n"
+        elif args.bridge_command == "forget":
+            text = json.dumps(forget(args.pair, args.ids), ensure_ascii=False) + "\n"
         else:
             text = json.dumps(resolve(args.pair, args.batch_id, **_parse_answer(args.answer)), ensure_ascii=False) + "\n"
     except (PairError, Refusal) as refused:

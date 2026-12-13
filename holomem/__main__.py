@@ -112,6 +112,12 @@ def main(argv: list[str] | None = None) -> int:
     undo.add_argument("pair")
     undo.add_argument("batch_id")
     undo.add_argument("numbers", nargs="*", type=int, help="the numbers n of the facts to take back (default: all)")
+    bridge_sub.add_parser("inbox", help="what the pair's inbox holds: number, text, when it arrived (read-only; "
+                                        "the texts on stdout)").add_argument("pair")
+    fgt = bridge_sub.add_parser("forget", help="forget inbox facts by their numbers; the next sync forgets them on "
+                                               "the side they came from")
+    fgt.add_argument("pair")
+    fgt.add_argument("ids", nargs="+", type=int, help="the numbers `inbox` lists")
     res = bridge_sub.add_parser("resolve", help="the owner's answer to a batch show printed")
     res.add_argument("pair")
     res.add_argument("batch_id")
