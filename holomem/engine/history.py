@@ -1039,8 +1039,8 @@ class HistoryMixin:
                 if busy is not None and busy[0]:
                     return False
                 # only the mark this rewrite served: a newer one asks for text written after the rewrite began
-                self._check_versions()
-                self._conn.execute("DELETE FROM meta WHERE key = 'scrub_pending' AND value = ?", (mark,))
+                with self._tx():
+                    self._conn.execute("DELETE FROM meta WHERE key = 'scrub_pending' AND value = ?", (mark,))
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # the cleared mark; text is already gone
                 return True
             except sqlite3.Error as exc:

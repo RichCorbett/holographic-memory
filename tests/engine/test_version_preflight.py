@@ -467,3 +467,76 @@ def test_migrate_true_repairs_index_dropped_after_init_ready(tmp_path, monkeypat
         assert check.execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_facts_trust'").fetchone()[0] == 1
     finally:
         check.close()
+
+
+def test_scrub_clear_holds_write_tx_across_version_check_and_refuses_too_new(tmp_path, monkeypatch):
+    # Case 1: during the post-VACUUM version check, a write transaction is already open so no external writer can
+    # commit a schema bump between _check_versions() and DELETE FROM meta WHERE key = 'scrub_pending'.
+    db1 = _seed(tmp_path / "lock_check")
+    s1 = MemoryStore(db1, hrr_dim=64)
+    try:
+        writer = _raw(db1)
+        try:
+            writer.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_pending', 'm1')")
+        finally:
+            writer.close()
+
+        real_check = MemoryStore._check_versions
+        calls = 0
+        saw_in_tx = False
+        racer_blocked = False
+
+        def _probe_on_third_check(self):
+            nonlocal calls, saw_in_tx, racer_blocked
+            calls += 1
+            real_check(self)
+            if calls == 3:
+                saw_in_tx = bool(self._conn.in_transaction)
+                racer = sqlite3.connect(str(db1), isolation_level=None, timeout=0.0)
+                try:
+                    try:
+                        racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+                    except sqlite3.OperationalError:
+                        racer_blocked = True
+                finally:
+                    racer.close()
+
+        monkeypatch.setattr(MemoryStore, "_check_versions", _probe_on_third_check)
+        assert s1.scrub() is True
+        assert calls == 3
+        assert saw_in_tx is True
+        assert racer_blocked is True
+    finally:
+        s1.close()
+
+    # Case 2: a version bump committed right before _tx() clears scrub_pending raises StoreTooNew and leaves the mark.
+    db2 = _seed(tmp_path / "bump_before_clear")
+    s2 = MemoryStore(db2, hrr_dim=64)
+    try:
+        writer = _raw(db2)
+        try:
+            writer.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_pending', 'm2')")
+        finally:
+            writer.close()
+
+        real_tx = MemoryStore._tx
+
+        def _bump_before_tx(self):
+            racer = _raw(db2)
+            try:
+                racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+            finally:
+                racer.close()
+            return real_tx(self)
+
+        monkeypatch.setattr(MemoryStore, "_tx", _bump_before_tx)
+        with pytest.raises(StoreTooNew):
+            s2.scrub()
+    finally:
+        s2.close()
+
+    ro = sqlite3.connect(db2.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        assert ro.execute("SELECT value FROM meta WHERE key = 'scrub_pending'").fetchone()[0] == "m2"
+    finally:
+        ro.close()

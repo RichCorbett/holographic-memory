@@ -139,7 +139,7 @@ def test_a_scrub_clears_only_the_mark_it_served(tmp_path):
         fired = []
 
         def before_clearing(sql):  # this scrub has rewritten and checkpointed the file
-            if sql.startswith("DELETE FROM meta") and not fired:
+            if sql == "BEGIN IMMEDIATE" and not fired:
                 reader.execute("BEGIN")
                 reader.execute("SELECT count(*) FROM facts").fetchone()
                 other.execute("INSERT INTO meta (key, value) VALUES ('scrub_pending', 'other-forget') "
