@@ -173,7 +173,11 @@ class NotFound(KeyError):
     """No such fact or entity: an answer to give the agent, not a missing argument (a KeyError from args[...])."""
 
 
-class HistoryTooNew(RuntimeError):
+class StoreTooNew(RuntimeError):
+    """The file carries a schema marker this version does not know: a newer release wrote it."""
+
+
+class HistoryTooNew(StoreTooNew):
     """The file carries a history schema this version does not know: a newer release wrote it. A writer refuses
     to open it (its migration would stamp the schema back and could mis-read new columns); readers still read."""
 
@@ -1018,6 +1022,7 @@ class HistoryMixin:
         """Rewrite the file and empty the WAL so freed pages keep no copy of forgotten text. Best effort: another
         process holding the database can block it; then the mark stays and the next open or forget retries."""
         with self._lock:
+            self._check_versions()
             mark = self._meta("scrub_pending")
             if self._conn.in_transaction or mark is None:
                 return mark is None
@@ -1033,6 +1038,7 @@ class HistoryMixin:
                 if busy is not None and busy[0]:
                     return False
                 # only the mark this rewrite served: a newer one asks for text written after the rewrite began
+                self._check_versions()
                 self._conn.execute("DELETE FROM meta WHERE key = 'scrub_pending' AND value = ?", (mark,))
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # the cleared mark; text is already gone
                 return True
@@ -1401,5 +1407,6 @@ class HistoryMixin:
         return out
 
 
-__all__ = ["HISTORY_SCHEMA", "VERSION_NAMES_TRIGGERS", "HistoryMixin", "HistoryUnavailable", "HistoryTooNew", "ChangedSince", "NotOwned",
+__all__ = ["HISTORY_SCHEMA", "VERSION_NAMES_TRIGGERS", "HistoryMixin", "HistoryUnavailable", "StoreTooNew",
+           "HistoryTooNew", "ChangedSince", "NotOwned",
            "DetailsLost", "NotFound", "CLOSED", "ORIGINS", "SOURCE_FIELDS", "normalize", "parse_day", "version_state", "source_of"]

@@ -67,3 +67,17 @@ def add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl
         if "duplicate column name" in str(exc).lower():
             return False
         raise
+
+
+def exec_ddl(conn: sqlite3.Connection, script: str) -> None:
+    """Execute a multi-statement DDL *script* without ``executescript()``'s implicit commit."""
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            sql = statement.strip()
+            if sql:
+                conn.execute(sql)
+            statement = ""
+    if statement.strip():
+        conn.execute(statement.strip())

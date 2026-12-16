@@ -16,9 +16,10 @@ from .entity_names import (  # noqa: F401 - re-exported: they lived here, and ca
     _RE_TOKEN, _capitalized_phrases, _entity_key_0160, _name_shaped, _outside_plain_quotes, _script_pieces, _valid_entity,
     _without_code, unusable_names)
 from .home import home
-from .history import HISTORY_SCHEMA, VERSION_NAMES_TRIGGERS, HistoryMixin, NotFound, error_kind, parse_day
+from .history import (HISTORY_SCHEMA, HISTORY_SCHEMA_VERSION, VERSION_NAMES_TRIGGERS, HistoryMixin, HistoryTooNew,
+                      NotFound, StoreTooNew, error_kind, parse_day)
 from .experience import ExperienceMixin
-from .sqlite_util import add_column_if_missing, apply_wal_with_fallback
+from .sqlite_util import add_column_if_missing, apply_wal_with_fallback, exec_ddl
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,25 @@ def _clamp_trust(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _check_versions_conn(conn: sqlite3.Connection) -> None:
+    """Read-only check refusing stores written by a newer release; DBs without ``meta`` or keys stay supported."""
+    try:
+        rows = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('schema_version', 'history_schema')"
+                                 ).fetchall())
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return
+        raise
+    raw_schema = rows.get("schema_version")
+    if raw_schema is not None and str(raw_schema).strip().isdigit() and int(raw_schema) > SCHEMA_VERSION:
+        raise StoreTooNew(f"this database was written by a newer holographic (schema {raw_schema}, this "
+                          f"version knows {SCHEMA_VERSION}): update holomem")
+    raw_history = rows.get("history_schema")
+    if raw_history is not None and str(raw_history).strip().isdigit() and int(raw_history) > HISTORY_SCHEMA_VERSION:
+        raise HistoryTooNew(f"this database was written by a newer holographic (history schema {raw_history}, this "
+                            f"version knows {HISTORY_SCHEMA_VERSION}): update holomem; not opened for writing")
+
+
 _UNRESTRICTED: set[str] = set()  # files whose owner-only mode could not be set, warned about once each
 
 
@@ -190,6 +210,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         with MemoryStore._shared_guard:
             entry = MemoryStore._shared.get(self._key)
             if entry is None:
+                self._preflight_ro(10.0)
                 # Autocommit outside explicit transactions (_tx): a failed statement never leaves a dangling
                 # transaction holding the write lock.
                 conn = sqlite3.connect(self._key, check_same_thread=False, timeout=10.0, isolation_level=None)
@@ -202,6 +223,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             self._entry, self._conn, self._lock = entry, entry["conn"], entry["lock"]
         with self._lock:  # schema initialised once per shared connection; migrated by the first writer
             try:
+                self._check_versions()
                 if not entry["ready"]:
                     self._init_db()
                     entry["ready"] = True
@@ -220,18 +242,53 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                 raise
         _restrict_permissions(self.db_path)
 
+    def _preflight_ro(self, timeout: float) -> None:
+        """Probe existing stores with WAL-aware ``?mode=ro`` before opening RW so a refused crashed-WAL open does not
+        checkpoint or remove sidecars."""
+        if self._key == ":memory:" or str(self.db_path).startswith("file:"):
+            return
+        try:
+            if not self.db_path.is_file() or self.db_path.stat().st_size == 0:
+                return
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        except OSError:
+            return
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if (code is not None and (code & 0xff) == sqlite3.SQLITE_BUSY) or "locked" in str(exc).lower():
+                raise
+            return
+        except sqlite3.DatabaseError:
+            return
+        try:
+            _check_versions_conn(conn)
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if (code is not None and (code & 0xff) == sqlite3.SQLITE_BUSY) or "locked" in str(exc).lower():
+                raise
+            return
+        except sqlite3.DatabaseError:
+            return
+        finally:
+            conn.close()
+
+    def _check_versions(self) -> None:
+        _check_versions_conn(self._conn)
+
     def _init_db(self) -> None:
         """Create schema, enable WAL via the shared fallback helper (NFS/SMB/FUSE degrade gracefully), add hrr_vector
         to pre-HRR DBs, and narrow the FTS update trigger of DBs created by older versions."""
-        apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)")
-        self._conn.executescript(_SCHEMA)
-        if "hrr_vector" not in {row[1] for row in self._conn.execute("PRAGMA table_info(facts)").fetchall()}:
-            add_column_if_missing(self._conn, "facts", "hrr_vector", "hrr_vector BLOB")
-        trigger = self._one("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'facts_au'")
-        if trigger is not None and "UPDATE OF" not in (trigger["sql"] or "").upper():
-            with self._tx():
+        with self._tx():
+            exec_ddl(self._conn, _SCHEMA)
+            if "hrr_vector" not in {row[1] for row in self._conn.execute("PRAGMA table_info(facts)").fetchall()}:
+                add_column_if_missing(self._conn, "facts", "hrr_vector", "hrr_vector BLOB")
+            trigger = self._one("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'facts_au'")
+            if trigger is not None and "UPDATE OF" not in (trigger["sql"] or "").upper():
                 self._conn.execute("DROP TRIGGER facts_au")
                 self._conn.execute(_FACTS_AU)
+        apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)")
 
     def _migrate(self) -> None:
         """Bring the store to SCHEMA_VERSION, idempotently, on every open. Additive only, so every older version
@@ -241,15 +298,15 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         - aliases it may have stored in the legacy ``entities.aliases`` column are copied into ``entity_aliases``;
         - HRR vectors are re-encoded when ``hrr_dim`` differs from the dimension they were written with (recorded in
           ``meta``; before 0.4.0, inferred from the stored blobs), so a changed setting no longer breaks queries.
-        0.8.0 adds the history tables (executescript commits, so before the transaction) and versions every fact; 0.14.0
+        0.8.0 adds the history tables inside the transaction and versions every fact; 0.14.0
         the vectors of search by meaning, whose rows for facts an older version deleted are dropped here; 0.15.0 the
         origin of a version and the confirmations of a fact, whose rows an older version's forget left are dropped;
         0.16.0 where an alias came from (entity_aliases.source: older rows and an older version's writes count as given
         by the user) and the tombstones of deleted names. The entity index is rebuilt after the migration, by
         _maybe_rebuild_entities. An older version reads such a store as before; one that writes to it as well may
         create a deleted name again from a new fact's text (its next open by this version does not notice that)."""
-        self._conn.executescript(HISTORY_SCHEMA + _EMBEDDINGS_SCHEMA + _ENTITY_SCHEMA + VERSION_NAMES_TRIGGERS)
         with self._tx():
+            exec_ddl(self._conn, HISTORY_SCHEMA + _EMBEDDINGS_SCHEMA + _ENTITY_SCHEMA + VERSION_NAMES_TRIGGERS)
             if "source" not in {r[1] for r in self._conn.execute("PRAGMA table_info(entity_aliases)")}:
                 # 0.16.0. 'legacy': written before, or by an older release since; nothing says whether someone gave it
                 self._conn.execute("ALTER TABLE entity_aliases ADD COLUMN source TEXT DEFAULT 'legacy'")
@@ -321,8 +378,12 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         return self._conn.execute(sql, params).fetchone()
 
     def _write(self, sql: str, params=()) -> sqlite3.Cursor:
-        """One write statement: autocommitted on its own, or part of the enclosing _tx()."""
-        return self._conn.execute(sql, params)
+        """One write statement: part of the enclosing _tx(), or wrapped in one so every write checks versions."""
+        with self._lock:
+            if self._conn.in_transaction:
+                return self._conn.execute(sql, params)
+            with self._tx():
+                return self._conn.execute(sql, params)
 
     @contextlib.contextmanager
     def _tx(self):
@@ -338,6 +399,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                 return
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                self._check_versions()
                 yield
                 self._conn.execute("COMMIT")
                 if getattr(_SPLITS, "pending", None):  # committed: what collect_splits reports (0.17.1)
@@ -638,7 +700,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         ids = ids[:_MAX_COUNTED_IDS]
         if not ids:
             return 0
-        with self._lock:
+        with self._lock, self._tx():
             before = self._conn.total_changes
             cur = self._write(f"UPDATE facts SET retrieval_count = retrieval_count + 1 "
                               f"WHERE fact_id IN ({','.join('?' * len(ids))})", ids)
