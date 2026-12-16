@@ -445,8 +445,9 @@ def test_a_search_as_of_a_day_sends_nothing_and_records_no_attempt(tmp_path, ran
     home = tmp_path / "on"
     deploy_store(home, settings(ranker) + "experience = true\n")
     from holomem.engine.store import MemoryStore
+    from holomem.memory import LocalTime
 
-    store = MemoryStore(home / "memory_store.db")
+    store = MemoryStore(home / "memory_store.db", tz=LocalTime())  # the server's timezone, not UTC
     try:
         today = store.today()  # the store's own day: the facts hold on it, a later day is refused
     finally:
