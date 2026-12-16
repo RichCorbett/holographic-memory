@@ -28,7 +28,8 @@ Requirements (rescoring, with holomem's state across processes):
   screened or checked for repeats); a candidate changed that was not shown leaves the receipt with the change counted;
 - the same holds for a fact another process ends while the hook waits on a writer after choosing (auto-extraction, the
   repeat-window write, the receipt), by the hook and by memory_recall: what is printed was current at a read taken
-  after the last step that can wait, and a fact dropped there is not counted as recalled;
+  after the last step that can wait, and a fact dropped there is not counted as recalled; a fact that stays shows the
+  trust, category and tags it has now, in the order the endpoint gave;
 - a state.db held by another process while the call fails: the hook still answers, the pause is simply not written.
 """
 from __future__ import annotations
@@ -995,6 +996,35 @@ def test_the_hook_does_not_print_a_fact_ended_while_the_repeat_window_was_writte
     assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
 
 
+# -- 19. what is shown of a fact that stays ---------------------------------------------------------------------------
+
+def _tune(home: Path, fact_id: int) -> None:
+    with closing(MemoryStore(home / "memory_store.db")) as store:
+        store.update_fact(fact_id, trust_delta=0.2, tags="deploy, staging", category="project")
+
+
+def test_the_hook_shows_the_trust_a_fact_has_now(tmp_path, ranker):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, lambda body: _tune(home, ids[-4])
+    block = recall_in(home)
+    assert f"- #{ids[-4]} [0.7] {DEPLOYS[0]}" in block, block
+    assert f"- #{ids[-3]} [0.5] " in block  # an untouched one as it was
+
+
+def test_search_shows_the_trust_category_and_tags_a_fact_has_now(tmp_path, ranker):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, lambda body: _tune(home, ids[-4])
+    with closing(Client(home).start()) as client:
+        found, error = client.call("memory_search", query=ASK)
+    assert not error, found
+    top = found["results"][0]  # the endpoint's order stands: a snapshot of the ranking
+    assert top["fact_id"] == ids[-4] and top["content"] == DEPLOYS[0]
+    assert (round(top["trust_score"], 2), top["category"], top["tags"]) == (0.7, "project", "deploy, staging")
+    assert len(found["results"]) == 4
+
+
 # -- 20. a fact dropped at the last read was never shown --------------------------------------------------------------
 
 def _after(monkeypatch, module, name: str, action) -> None:
@@ -1094,6 +1124,15 @@ def test_a_busy_state_db_leaves_the_cleanup_undone_without_waiting_for_it(tmp_pa
     assert any("not undone" in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
 
 
+def test_the_block_line_shows_the_trust_of_the_last_read(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None))
+    _after(monkeypatch, State, "remember", lambda: _tune(home, ids[-4]))  # after the first check, before the last
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert f"- #{ids[-4]} [0.7] {DEPLOYS[0]}" in block, block
+    assert f"- #{ids[-3]} [0.5] " in block
+
+
 def _search_in(home: Path, monkeypatch, query: str = ASK) -> dict:
     monkeypatch.setenv("HOLOMEM_HOME", str(home))
     cfg, ctx = holo_config.load(), Context(client="claude-code", session_id="s1")
@@ -1105,6 +1144,16 @@ def _search_in(home: Path, monkeypatch, query: str = ASK) -> dict:
         memory.close()
     assert not error, found
     return found
+
+
+def test_search_shows_the_trust_category_and_tags_of_the_last_read(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    _after(monkeypatch, journal, "record", lambda: _tune(home, ids[-4]))  # after the receipt, before the last read
+    found = _search_in(home, monkeypatch)
+    top = next(r for r in found["results"] if r["fact_id"] == ids[-4])
+    assert (round(top["trust_score"], 2), top["category"], top["tags"]) == (0.7, "project", "deploy, staging")
+    assert "memory_attempt" in found  # nothing was cut: the receipt stands
 
 
 def test_search_declines_the_receipt_that_names_a_fact_the_last_read_cut(tmp_path, monkeypatch):

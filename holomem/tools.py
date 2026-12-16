@@ -752,12 +752,13 @@ class Tools:
         results = self.retriever.still_current(results, category, floor)  # the rerank took time: only what holds now
         results = self._with_origins(results)
         attempt = journal.record(self.memory, self.state, self.ctx, "search", results, trace)  # also when empty
-        # the receipt may have waited on the store (retention, a writer): the last look, before the answer is made. A
-        # fact gone since was not delivered, so the receipt that named it is taken back
+        # the receipt may have waited on the store (retention, a writer): the last look, before the answer is made. What
+        # it holds is what is shown; a fact gone since was not delivered, so the receipt that named it is taken back
         kept = self.retriever.still_current(results, category, floor)
         if len(kept) < len(results):
             journal.decline(self.memory, self.state, attempt)
-            results, attempt = kept, None
+            attempt = None
+        results = kept
         answer: dict = {"results": results, "count": len(results)}
         if attempt:
             answer["memory_attempt"] = attempt

@@ -329,21 +329,22 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
     origins = store.origins(ids)
     sources = store.current_sources(ids) if cfg.recall_source == "short" else {}
 
-    lines = [f"- #{f['fact_id']} [{f.get('trust_score', 0):.1f}] {one_line(f.get('content', ''))}"
-             + (" (by meaning)" if f["fact_id"] in by_meaning else "")
-             + (" (inferred)" if (origins.get(f["fact_id"]) or {}).get("origin") == "inferred" else "")
-             + (_source_suffix(sources.get(f["fact_id"]), ctx) if sources else "") for f in fresh]
+    def line(f: dict) -> str:
+        return (f"- #{f['fact_id']} [{f.get('trust_score', 0):.1f}] {one_line(f.get('content', ''))}"
+                + (" (by meaning)" if f["fact_id"] in by_meaning else "")
+                + (" (inferred)" if (origins.get(f["fact_id"]) or {}).get("origin") == "inferred" else "")
+                + (_source_suffix(sources.get(f["fact_id"]), ctx) if sources else ""))
+
     if cfg.prefetch_max_tokens:
-        used, kept, kept_lines = approx_tokens(HEADER), [], []
+        used, kept = approx_tokens(HEADER), []
         if cfg.experience:  # the attempt line is known only after; its length is fixed
             used += approx_tokens(journal.ATTEMPT_PREFIX + "0" * journal.ATTEMPT_ID_CHARS)
-        for fact, line in zip(fresh, lines):
-            cost = approx_tokens("\n" + line)
+        for fact in fresh:
+            cost = approx_tokens("\n" + line(fact))
             if used + cost <= cfg.prefetch_max_tokens:
                 kept.append(fact)
-                kept_lines.append(line)
                 used += cost
-        fresh, lines = kept, kept_lines
+        fresh = kept
         if not fresh:
             return ""
     # only what goes in counts as recalled; bookkeeping: another process holding state.db costs the repeat window
@@ -360,8 +361,9 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
     budget.step("journal")
     attempt = journal.record(memory, state, ctx, "prefetch", fresh, trace, budget)
     # the bookkeeping may have waited on state.db or the store: the last look, in the same read as the first, is
-    # the one before the text leaves. A fact gone since was never shown: its repeat-window row, its count and the
-    # receipt that named it are taken back, each in a write that does not wait (nothing here may delay the answer)
+    # the one before the text leaves, and the line is made from it (trust as it is now; the order and the choice are
+    # those of the ranking). A fact gone since was never shown: its repeat-window row, its count and the receipt that
+    # named it are taken back, each in a write that does not wait (nothing here may delay the answer)
     kept = retriever.still_current(fresh, min_trust=cfg.min_trust_threshold)
     if len(kept) < len(fresh):
         alive = {f["fact_id"] for f in kept}
@@ -375,7 +377,6 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
             logger.warning("holomem: facts cut from the answer not taken back (%s)", type(exc).__name__)
         journal.decline(memory, state, attempt)
         attempt = None
-        lines = [line for fact, line in zip(fresh, lines) if fact["fact_id"] in alive]
-        if not lines:
+        if not kept:
             return ""
-    return HEADER + "\n" + "\n".join(lines) + (f"{journal.ATTEMPT_PREFIX}{attempt}" if attempt else "")
+    return HEADER + "\n" + "\n".join(line(f) for f in kept) + (f"{journal.ATTEMPT_PREFIX}{attempt}" if attempt else "")
