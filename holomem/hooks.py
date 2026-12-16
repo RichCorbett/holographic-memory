@@ -56,7 +56,7 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
         from .session import block
 
         budget.step("open")
-        memory = open_memory(cfg, ctx)
+        memory = open_memory(cfg, ctx, nowait=True)
         try:
             return answer(event, block(cfg, memory, scoped_out=cfg.scope == "project" and not ctx.cwd,
                                        client=client, cwd=ctx.cwd))
@@ -74,7 +74,7 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
     if is_greeting(prompt):
         return ""
     budget.step("open")
-    memory = open_memory(cfg, ctx)
+    memory = open_memory(cfg, ctx, nowait=True)
     if memory is None:
         return ""
     try:
