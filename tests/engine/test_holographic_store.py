@@ -16,7 +16,7 @@ import threading
 
 import pytest
 
-from holomem.engine.store import MemoryStore
+from holomem.engine.store import MemoryStore, text_hash
 
 @pytest.fixture(autouse=True)
 def _clean_shared_registry():
@@ -193,3 +193,323 @@ class TestConcurrency:
         finally:
             broken.close()
             sibling.close()
+
+
+FACT = "The berry farm opens on Saturdays."
+
+
+def _count(path) -> int:
+    """Facts as a separate, new connection sees them: what a second process or a reopen would find."""
+    other = sqlite3.connect(str(path))
+    try:
+        return other.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+    finally:
+        other.close()
+
+
+def _fail_in_tx_and_lose_the_rollback(store, *, deny_rollback: bool) -> None:
+    """The body of a write raises ValueError; with *deny_rollback* SQLite refuses the ROLLBACK that follows (a full
+    disk, an I/O error), then lets statements through again."""
+    conn = store._conn
+    conn.set_authorizer(lambda op, name, *_: sqlite3.SQLITE_DENY
+                        if deny_rollback and op == sqlite3.SQLITE_TRANSACTION and name == "ROLLBACK" else sqlite3.SQLITE_OK)
+    try:
+        with pytest.raises(ValueError, match="body failed"):
+            with store._tx():
+                raise ValueError("body failed")
+    finally:
+        try:
+            conn.set_authorizer(None)
+        except sqlite3.ProgrammingError:
+            pass  # closed: the store gave up that connection, there is nothing left to let through
+
+
+class _StuckConnection(sqlite3.Connection):
+    """A connection that, while *stuck*, cannot be closed: the rollback and the close of a broken disk both fail."""
+    stuck = False
+
+    def close(self):
+        if self.stuck:
+            raise sqlite3.OperationalError("disk I/O error")
+        super().close()
+
+
+class TestFailedRollback:
+    """A ROLLBACK that fails leaves the shared connection inside the transaction. A sibling took that for nesting and
+    its write was acknowledged, then never committed: visible on the shared connection, gone on reopen."""
+
+    def test_a_write_after_a_rollback_that_failed_is_durable_or_raises(self, db_path):
+        a, b = MemoryStore(db_path), MemoryStore(db_path)
+        try:
+            _fail_in_tx_and_lose_the_rollback(a, deny_rollback=True)
+            try:
+                b.add_fact(FACT)
+            except sqlite3.Error:
+                pass  # refused: nothing was promised
+            else:
+                assert _count(db_path) == 1, "add_fact returned a fact id, but a separate connection does not see the fact"
+        finally:
+            a.close()
+            b.close()
+        with MemoryStore(db_path) as again:
+            assert again.count_facts() == _count(db_path)
+
+    def test_the_handles_of_a_connection_whose_rollback_failed_fail_on_their_next_use(self, db_path):
+        a, b = MemoryStore(db_path), MemoryStore(db_path)
+        try:
+            _fail_in_tx_and_lose_the_rollback(a, deny_rollback=True)
+            for handle in (a, b):
+                with pytest.raises(sqlite3.Error):
+                    handle.add_fact(FACT)
+                with pytest.raises(sqlite3.Error):
+                    handle.count_facts()
+            assert _count(db_path) == 0
+        finally:
+            a.close()
+            b.close()
+
+    def test_a_new_open_after_a_failed_rollback_gets_a_working_connection(self, db_path):
+        a, b = MemoryStore(db_path), MemoryStore(db_path)
+        stranded = a._conn
+        try:
+            _fail_in_tx_and_lose_the_rollback(a, deny_rollback=True)
+            with MemoryStore(db_path) as fresh:
+                assert fresh._conn is not stranded
+                assert fresh._conn.in_transaction is False
+                fresh.add_fact(FACT)
+                assert _count(db_path) == 1
+        finally:
+            a.close()
+            b.close()
+        assert MemoryStore._shared == {}
+        with MemoryStore(db_path) as again:
+            assert again.count_facts() == 1
+
+    def test_a_rollback_that_works_leaves_the_siblings_alone(self, db_path):
+        a, b = MemoryStore(db_path), MemoryStore(db_path)
+        try:
+            shared = a._conn
+            _fail_in_tx_and_lose_the_rollback(a, deny_rollback=False)
+            assert a._conn.in_transaction is False
+            assert a._conn is b._conn is shared
+            b.add_fact(FACT)
+            assert a.count_facts() == 1
+            assert _count(db_path) == 1
+        finally:
+            a.close()
+            b.close()
+        with MemoryStore(db_path) as again:
+            assert again.count_facts() == 1
+
+    def test_nested_transactions_still_join_the_outer_one(self, db_path):
+        with MemoryStore(db_path) as store:
+            with store._tx():
+                with store._tx():
+                    store.add_fact(FACT)
+                assert store._conn.in_transaction is True
+                assert _count(db_path) == 0  # not committed before the outer one ends
+            assert _count(db_path) == 1
+            with pytest.raises(ValueError, match="inner failed"):
+                with store._tx():
+                    store.add_fact("A second fact.")
+                    with store._tx():
+                        raise ValueError("inner failed")
+            assert store.count_facts() == 1  # the whole outer transaction went, and the connection is still good
+            store.add_fact("A third fact.")
+            assert _count(db_path) == 2
+
+    def test_a_connection_that_cannot_be_closed_after_a_failed_rollback_is_not_used_again(self, db_path, monkeypatch):
+        real_connect = sqlite3.connect
+        with monkeypatch.context() as opening:
+            opening.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(*a, factory=_StuckConnection, **kw))
+            a, b = MemoryStore(db_path), MemoryStore(db_path)
+        conn = a._conn
+        try:
+            conn.stuck = True
+            _fail_in_tx_and_lose_the_rollback(a, deny_rollback=True)
+            assert conn.in_transaction is True  # still open, still inside the transaction
+            for handle in (a, b):
+                with pytest.raises(sqlite3.Error):
+                    handle.count_facts()
+                with pytest.raises(sqlite3.Error):
+                    handle.add_fact(FACT)
+            assert _count(db_path) == 0
+        finally:
+            conn.stuck = False
+            a.close()
+            b.close()
+
+
+def _double_fault_then_close_the_first(db_path, monkeypatch):
+    """Two handles; a transaction fails, its ROLLBACK is denied and the close of the connection fails too (both
+    handles are quarantined, the connection stays open inside the transaction); then the NON-last handle is closed
+    and SQLite lets statements through again. Returns (closed handle, sibling, raw connection)."""
+    real_connect = sqlite3.connect
+    with monkeypatch.context() as opening:
+        opening.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(*a, factory=_StuckConnection, **kw))
+        a, b = MemoryStore(db_path), MemoryStore(db_path)
+    a.add_fact(FACT)
+    raw = a._conn
+    raw.stuck = True
+    _fail_in_tx_and_lose_the_rollback(a, deny_rollback=True)
+    assert a.quarantined and b.quarantined
+    a.close()
+    raw.set_authorizer(None)
+    assert raw.in_transaction is True
+    return a, b, raw
+
+
+def _what_a_separate_connection_sees(path) -> tuple:
+    other = sqlite3.connect(str(path))
+    try:
+        return tuple(other.execute("SELECT helpful_count, (SELECT COUNT(*) FROM fact_embeddings) FROM facts "
+                                   "WHERE fact_id = 1").fetchone())
+    finally:
+        other.close()
+
+
+class TestReleasedHandleOfAQuarantinedConnection:
+    """Releasing a handle cleared its entry, and with it the only thing that said the connection was given up: the
+    closed handle got the raw connection back, still inside the stranded transaction, and acknowledged writes that
+    were never committed."""
+
+    @pytest.mark.parametrize("write", [
+        pytest.param(lambda handle: handle.record_feedback(1, True), id="record_feedback"),
+        pytest.param(lambda handle: handle.put_vectors("test", [(1, text_hash(FACT), b"1234")]), id="put_vectors"),
+    ])
+    def test_a_handle_closed_after_the_double_fault_acknowledges_nothing(self, db_path, monkeypatch, write):
+        closed, sibling, raw = _double_fault_then_close_the_first(db_path, monkeypatch)
+        try:
+            with pytest.raises(sqlite3.Error):
+                write(closed)
+            assert _what_a_separate_connection_sees(db_path) == (0, 0)
+        finally:
+            raw.stuck = False
+            sibling.close()
+
+    def test_a_handle_closed_before_the_double_fault_acknowledges_nothing_either(self, db_path, monkeypatch):
+        real_connect = sqlite3.connect
+        with monkeypatch.context() as opening:
+            opening.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(*a, factory=_StuckConnection, **kw))
+            closed, other = MemoryStore(db_path), MemoryStore(db_path)
+        closed.add_fact(FACT)
+        closed.close()  # healthy: the connection goes on with the other handle
+        raw = other._conn
+        raw.stuck = True
+        try:
+            _fail_in_tx_and_lose_the_rollback(other, deny_rollback=True)
+            raw.set_authorizer(None)
+            with pytest.raises(sqlite3.Error):
+                closed.record_feedback(1, True)
+            assert _what_a_separate_connection_sees(db_path) == (0, 0)
+        finally:
+            raw.stuck = False
+            other.close()
+
+    def test_the_sibling_is_still_quarantined_and_the_closed_handle_says_so(self, db_path, monkeypatch):
+        closed, sibling, raw = _double_fault_then_close_the_first(db_path, monkeypatch)
+        try:
+            assert closed.quarantined is True and sibling.quarantined is True
+            with pytest.raises(sqlite3.ProgrammingError):
+                sibling.count_facts()
+            with pytest.raises(sqlite3.ProgrammingError):
+                closed.count_facts()
+        finally:
+            raw.stuck = False
+            sibling.close()
+            closed.close()  # twice: nothing more happens
+
+    def test_the_stores_that_open_a_connection_of_their_own_still_construct(self, db_path):
+        from holomem.bridge.endpoint import _reader
+        from holomem.engine.memory_map import _ReadOnlyStore
+        from holomem.export import _journal_reader
+
+        with MemoryStore(db_path) as store:
+            store.add_fact(FACT)
+        reader = _reader(db_path)
+        try:
+            assert reader.count_facts() == 1 and reader.quarantined is False
+        finally:
+            reader.close()
+        snapshot = _ReadOnlyStore(db_path)
+        try:
+            assert snapshot.count_facts() == 1 and snapshot.quarantined is False
+        finally:
+            snapshot.close()
+            snapshot.close()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            assert _journal_reader(conn)._conn is conn
+        finally:
+            conn.close()
+
+
+def _handles_closed_first_then_fault_on_it(db_path, monkeypatch, count, *, stuck):
+    """*count* handles on a store that holds one fact; the first is closed (non-last), then a transaction fails ON THAT
+    CLOSED HANDLE and its ROLLBACK is denied (with *stuck*, the close of the connection fails too: it stays open
+    inside the transaction). Returns (handles, raw connection, what a separate connection saw before)."""
+    with MemoryStore(db_path) as seed:
+        seed.add_fact(FACT)
+    real_connect = sqlite3.connect
+    with monkeypatch.context() as opening:
+        opening.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(*a, factory=_StuckConnection, **kw))
+        handles = [MemoryStore(db_path) for _ in range(count)]
+    raw = handles[0]._conn
+    raw.stuck = stuck
+    handles[0].close()
+    _fail_in_tx_and_lose_the_rollback(handles[0], deny_rollback=True)
+    return handles, raw, _dump(db_path)
+
+
+def _dump(path) -> list:
+    other = sqlite3.connect(str(path))
+    try:
+        return list(other.iterdump())
+    finally:
+        other.close()
+
+
+_SIBLING_WRITES = [
+    pytest.param(lambda handle: handle.add_fact("The bank is open on Thursdays."), id="add_fact"),
+    pytest.param(lambda handle: handle.end_fact(1), id="end_fact"),
+    pytest.param(lambda handle: handle.forget_fact(1), id="forget_fact"),
+]
+
+
+class TestFaultOnAHandleThatWasClosed:
+    """A closed handle (not the last) still reaches the shared connection. When ITS transaction failed and its
+    ROLLBACK was denied, _quarantine wrote to the entry through `_entry`, which close() had cleared: nothing was
+    marked or closed, the body's exception was replaced by a TypeError, and the sibling wrote into the stranded
+    transaction and was acknowledged."""
+
+    @pytest.mark.parametrize("write", _SIBLING_WRITES)
+    @pytest.mark.parametrize("count", [2, 3])
+    def test_the_sibling_does_not_acknowledge_a_write_into_the_stranded_transaction(self, db_path, monkeypatch,
+                                                                                      count, write):
+        handles, raw, before = _handles_closed_first_then_fault_on_it(db_path, monkeypatch, count, stuck=True)
+        try:
+            raw.set_authorizer(None)
+            assert raw.in_transaction is True  # the stranded transaction: the connection could not be closed
+            assert all(handle.quarantined for handle in handles)
+            with pytest.raises(sqlite3.Error):
+                write(handles[-1])
+            assert _dump(db_path) == before
+        finally:
+            raw.stuck = False
+            for handle in handles:
+                handle.close()
+
+    def test_a_fresh_open_after_the_fault_on_a_closed_handle_works(self, db_path, monkeypatch):
+        handles, raw, before = _handles_closed_first_then_fault_on_it(db_path, monkeypatch, 2, stuck=False)
+        try:
+            assert all(handle.quarantined for handle in handles)
+            with pytest.raises(sqlite3.Error):
+                handles[-1].add_fact("The bank is open on Thursdays.")
+            assert _dump(db_path) == before
+            with MemoryStore(db_path) as fresh:
+                assert fresh._conn is not raw and fresh.quarantined is False
+                fresh.add_fact("The cider press runs on Fridays.")
+            assert _count(db_path) == 2
+        finally:
+            for handle in handles:
+                handle.close()

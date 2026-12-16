@@ -208,7 +208,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             self._key = str(self.db_path)
         with MemoryStore._shared_guard:
             entry = MemoryStore._shared.get(self._key)
-            if entry is None:
+            if entry is None or entry.get("broken"):  # broken: its rollback failed (_quarantine); not shared again
                 # Autocommit outside explicit transactions (_tx): a failed statement never leaves a dangling
                 # transaction holding the write lock.
                 conn = sqlite3.connect(self._key, check_same_thread=False, timeout=10.0, isolation_level=None)
@@ -219,6 +219,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                                                           "migrated": False, "generation": 0}
             entry["refs"] += 1
             self._entry, self._conn, self._lock = entry, entry["conn"], entry["lock"]
+            self._held = entry  # close() clears _entry; the entry's mark that its connection was given up outlives it
         with self._lock:  # schema initialised once per shared connection; migrated by the first writer
             try:
                 if not entry["ready"]:
@@ -239,6 +240,26 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                 raise
         self._opened = True
         _restrict_permissions(self.db_path)
+
+    @property
+    def quarantined(self) -> bool:
+        """Was the connection of this store given up after a rollback that failed (_quarantine)? Every use raises,
+        a handle closed meanwhile or since included: close() clears _entry, not _held."""
+        held = getattr(self, "_held", None)  # a subclass that opens its own connection has none
+        return held is not None and bool(held.get("broken"))
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """The shared connection, unless its rollback failed (_quarantine): then every use raises, whether or not
+        closing it worked. All statements of the store and its mixins reach the connection through here."""
+        if self.quarantined:
+            raise sqlite3.ProgrammingError("the connection of this store was left inside a transaction that could not"
+                                           " be rolled back and is closed; open the store again")
+        return self._raw
+
+    @_conn.setter
+    def _conn(self, conn: sqlite3.Connection) -> None:
+        self._raw = conn
 
     def _init_db(self) -> None:
         """Create schema, enable WAL via the shared fallback helper (NFS/SMB/FUSE degrade gracefully), add hrr_vector
@@ -387,8 +408,30 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                         self._conn.execute("ROLLBACK")
                     except sqlite3.Error as exc:  # the connection is broken: the error raised below says so
                         logger.warning("holographic: rollback after a failed write failed too (%s)", exc)
+                        if self._conn.in_transaction:
+                            self._quarantine()
                 self._bump()  # anything cached inside the transaction never happened
                 raise
+
+    def _quarantine(self) -> None:
+        """The ROLLBACK failed and the connection is still inside the transaction: whatever any handle writes on it
+        next would join that transaction, be acknowledged and never be committed. Close it (SQLite drops the open
+        transaction with it; the file's journal is rolled back by the next open) so that every handle of this entry
+        fails on its next use, and mark the entry so that the next open of the path makes a new connection. The
+        registry is not touched here: this runs under the entry's lock, and the guard is taken before it elsewhere.
+
+        A holder that keeps its store must open it again: the MCP server asks `quarantined` before each use and, when
+        it is set, closes what it holds and opens anew, so the call that hit the failure answers its error and the
+        next one works. If the close failed too, the stranded transaction keeps the write lock until the process
+        ends and that next write waits out the busy timeout and fails with "database is locked". A hook opens the
+        store per run and is fine on the next one."""
+        self._held["broken"] = True  # _held: a handle closed meanwhile has no _entry, the connection is still shared
+        logger.warning("holographic: %s is closed for every handle of this process: its connection was left inside a"
+                       " transaction that could not be rolled back; the next open starts a new connection", self._key)
+        try:
+            self._raw.close()
+        except sqlite3.Error as exc:  # nothing more can be done for it: _conn refuses it from here on
+            logger.warning("holographic: closing the connection failed too (%s)", exc)
 
     def read(self, sql: str, params=()) -> list:
         """Run a read under the store lock (a consistent snapshot against this process's writers)."""

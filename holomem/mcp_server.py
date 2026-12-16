@@ -66,6 +66,14 @@ class Server:
         self._vectors: threading.Thread | None = None
 
     def _tools(self) -> Tools | None:
+        if self.tools is not None and self.memory.store.quarantined:
+            # its connection was given up after a rollback that failed: let go of it, the next open is a new one
+            memory, state = self.memory, self.state
+            self.tools = self.memory = self.state = None
+            try:
+                memory.close()
+            finally:
+                state.close()
         if self.tools is None:
             self.memory = open_memory(self.cfg, self.ctx)
             if self.memory is None:

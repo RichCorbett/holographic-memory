@@ -181,7 +181,8 @@ class EntityMixin:
 
     def _bump(self) -> None:
         """Invalidate per-connection caches (the known-entity index) after an entity change or a rollback."""
-        self._entry["generation"] = self._entry.get("generation", 0) + 1
+        entry = getattr(self, "_held", None) or self._entry  # a closed handle's rollback still invalidates the shared caches
+        entry["generation"] = entry.get("generation", 0) + 1
 
     def entity_ids(self, name: str) -> list[int]:
         """Entities whose name or an alias has the identity key of *name* (see entity_key). Entities an older
