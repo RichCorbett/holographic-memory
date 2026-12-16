@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS entity_tombstones (
 """
 _HELPFUL_DELTA, _UNHELPFUL_DELTA = 0.05, -0.10
 
+_STALE_VECTORS = "WHERE hrr_vector IS NULL OR LENGTH(hrr_vector) NOT IN (?, ?)"  # with _vector_sizes
 _ENTITY_NAMES_SQL = "SELECT e.name FROM entities e JOIN fact_entities fe ON fe.entity_id = e.entity_id WHERE fe.fact_id = ?"
 
 
@@ -173,6 +174,25 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
 
     _shared: dict = {}
     _shared_guard = threading.Lock()
+    _hrr_loaded: "bool | None" = None  # whether numpy loads; None until asked (see _hrr_available)
+    _opened = False  # __init__ has finished: what a transaction does before that, the open's own work, asks itself
+
+    def _ask_numpy(self) -> bool:
+        """Whether numpy loads, asked on first use: opening a store to read facts does not import it. A writer asks
+        before it takes the write lock (_tx, _migrate, _maybe_rebuild_entities) where it knows a vector is to be
+        encoded, so that the import is not for another process to wait out there; a change another process makes
+        after that is found under the lock, and the import happens there."""
+        if self._hrr_loaded is None:
+            self._hrr_loaded = hrr.has_numpy()
+        return self._hrr_loaded
+
+    @property
+    def _hrr_available(self) -> bool:
+        return self._ask_numpy()
+
+    @_hrr_available.setter
+    def _hrr_available(self, value: bool) -> None:
+        self._hrr_loaded = value
 
     def __init__(self, db_path: "str | Path | None" = None, default_trust: float = 0.5, hrr_dim: int = 1024, *,
                  migrate: bool = True, tz=None) -> None:
@@ -181,7 +201,6 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         self.db_path = Path(db_path).expanduser()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.default_trust, self.hrr_dim = _clamp_trust(default_trust), hrr_dim
-        self._hrr_available = hrr.has_numpy()
         self.tz = tz  # local dates of the history (recorded_on, "today"); None = UTC
         try:  # resolve() so symlinked/relative paths to the same file share ONE connection
             self._key = str(self.db_path.resolve())
@@ -218,6 +237,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             except BaseException:
                 self.close()  # drop our reference; a broken connection must not stay registered
                 raise
+        self._opened = True
         _restrict_permissions(self.db_path)
 
     def _init_db(self) -> None:
@@ -249,6 +269,10 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         _maybe_rebuild_entities. An older version reads such a store as before; one that writes to it as well may
         create a deleted name again from a new fact's text (its next open by this version does not notice that)."""
         self._conn.executescript(HISTORY_SCHEMA + _EMBEDDINGS_SCHEMA + _ENTITY_SCHEMA + VERSION_NAMES_TRIGGERS)
+        # A hint, not the check: _sync_hrr_dim looks again under the lock, where nothing can be added after it. A vector
+        # another process makes stale between the two still needs numpy there; that import is under the lock.
+        if self._vectors_stale() or self._meta("hrr_dim") != str(self.hrr_dim):
+            self._ask_numpy()  # vectors to encode: the import before the lock where it is known to be needed
         with self._tx():
             if "source" not in {r[1] for r in self._conn.execute("PRAGMA table_info(entity_aliases)")}:
                 # 0.16.0. 'legacy': written before, or by an older release since; nothing says whether someone gave it
@@ -287,13 +311,20 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         self._write("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, value))
 
+    def _vector_sizes(self) -> tuple:
+        return 4 + 4 * self.hrr_dim, 8 * self.hrr_dim
+
+    def _vectors_stale(self) -> bool:
+        """Whether a vector is missing or of another size than hrr_dim: one row looked at, none read."""
+        return self._one(f"SELECT 1 FROM facts {_STALE_VECTORS} LIMIT 1", self._vector_sizes()) is not None
+
     def _check_vectors(self) -> None:
         """Re-encode vectors whose size does not match hrr_dim (another version or setting wrote them)."""
-        if not self._hrr_available:
+        # numpy is asked for only when a vector needs it, and the rows are read only when it can encode them
+        if not self._vectors_stale() or not self._ask_numpy():
             return
-        sizes = (4 + 4 * self.hrr_dim, 8 * self.hrr_dim)
-        stale = self._conn.execute("SELECT fact_id, content FROM facts WHERE hrr_vector IS NULL OR LENGTH(hrr_vector) NOT IN (?, ?)",
-                                   sizes).fetchall()
+        stale = self._conn.execute(f"SELECT fact_id, content FROM facts {_STALE_VECTORS}",
+                                   self._vector_sizes()).fetchall()
         if stale:
             with self._tx():
                 for row in stale:
@@ -301,9 +332,12 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
 
     def _sync_hrr_dim(self) -> None:
         """Record hrr_dim; re-encode every vector when the configured dimension differs from the stored one."""
+        stored = self._meta("hrr_dim")
+        if stored == str(self.hrr_dim):  # nothing to record; numpy is asked for only when a vector needs it
+            self._check_vectors()
+            return
         if not self._hrr_available:
             return
-        stored = self._meta("hrr_dim")
         if stored is None:  # before 0.4.0: infer from a stored blob (prefixed float32 or legacy float64)
             blob = self._one("SELECT hrr_vector FROM facts WHERE hrr_vector IS NOT NULL LIMIT 1")
             if blob is not None:
@@ -336,6 +370,8 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             if self._conn.in_transaction:
                 yield
                 return
+            if self._opened:  # the open's own work asks where it needs numpy (_migrate, _maybe_rebuild_entities)
+                self._ask_numpy()  # a writer that may encode a vector: the import is not done under the lock
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
@@ -766,6 +802,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             logger.info("holographic: %d facts, %d characters; the entity index is rebuilt on request "
                         "(fact_store rebuild_entities)", facts, chars)
             return
+        self._ask_numpy()  # the rebuild encodes the vectors of the facts it relinks, in a transaction
         try:
             result = self.rebuild_entity_index()
         except Exception as exc:  # noqa: BLE001 - the old index works; never fail an open over it

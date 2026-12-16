@@ -209,8 +209,6 @@ def _meaning(memory: Memory, state: State, query: str, whole: str, budget: Budge
 
 def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budget | None = None) -> str:
     """The block for this prompt, "" when nothing is relevant."""
-    from .engine.screen import _recall_problem, _role_prompt, _sendable
-
     budget = budget or Budget()
     cfg, store, retriever = memory.cfg, memory.store, memory.retriever
     query = (prompt or "")[:_QUERY_CHARS]
@@ -225,6 +223,8 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
         if last is not None and turn - last <= cfg.prefetch_repeat_turns:
             trace.observe("rejected_repeat", [fact])
             return False
+        from .engine.screen import _recall_problem, _role_prompt  # ~50 regexes to compile: only for a fact that passed
+
         if _recall_problem(fact.get("content", "")) is not None or _role_prompt(fact.get("content", "")):
             trace.observe("rejected_safety", [fact])
             return False
@@ -289,7 +289,11 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
         # the small streams first: a call sends the first documents only (top_k, fewer on a slow endpoint)
         pool = meaning_facts + named + words
         trace.observe("rerank_union", pool)
-        positions = [i for i, f in enumerate(pool) if _sendable(f.get("content") or "")]
+        positions = []
+        if pool:  # the screen compiles its regexes at import: an empty pool has nothing to screen
+            from .engine.screen import _sendable
+
+            positions = [i for i, f in enumerate(pool) if _sendable(f.get("content") or "")]
         try:
             budget.step("rerank")
             ranked = rescoring.scores(state, query, [pool[i].get("content") or "" for i in positions], budget) \
