@@ -7,7 +7,6 @@ import sqlite3
 import time
 import uuid
 
-from .screen import _recall_problem
 from .history import source_of
 
 TTL = 30 * 86400
@@ -260,6 +259,7 @@ class ExperienceMixin:
             raise ValueError("Unknown outcome or reason")
         if actor != "agent":
             raise ValueError("Human verification is unsupported; agent reports cannot assert it")
+        from .screen import _recall_problem  # its regexes compile at import: only a correction or a task needs them
         if not isinstance(correction, str) or len(correction) > 400 or (correction and _recall_problem(correction)):
             raise ValueError("Correction must be safe plain text, at most 400 characters")
         if not isinstance(task, str) or len(task) > 160 or (task and _recall_problem(task)):
