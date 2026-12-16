@@ -118,6 +118,21 @@ def record(memory, state, ctx, kind: str, facts: list[dict], trace: Trace, budge
     return attempt
 
 
+def decline(memory, state, attempt: str | None) -> None:
+    """Take back the receipt *attempt* (from record) of an emission cut after it was written: its facts were not all
+    delivered. What the late-edit path does by raising before the write: no receipt. Never waits and never raises: a
+    write another process blocks is skipped and said (the receipt then stays, unnamed in any answer)."""
+    if not attempt:
+        return
+    try:
+        dropped = memory.store.drop_attempt(attempt)
+        unlinked = state.unlink_attempt(attempt)
+    except Exception:  # noqa: BLE001 - optional: the answer goes on
+        dropped = unlinked = False
+    if not (dropped and unlinked):
+        logger.warning("holomem: receipt of a cut answer not undone (store or state.db busy)")
+
+
 def link_of(memory, state, attempt_id) -> dict | None:
     """The link of *attempt_id* in this database, or None (never recorded here, forgotten, or a link that failed)."""
     if state is None or not isinstance(attempt_id, str):

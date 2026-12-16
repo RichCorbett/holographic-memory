@@ -82,13 +82,17 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
 
         state = State(cfg.state_path)
         try:
-            text = recall(memory, state, ctx, prompt, budget)
-            # after recall: a sentence stored now is not handed back in the same turn
-            if cfg.auto_extract and budget.left() >= EXTRACT_MIN_LEFT:
-                from .extract import extract
+            def extract_now() -> None:
+                # once the facts are chosen: a sentence stored now is not handed back in the same turn. Before they
+                # are checked against the store: the write may wait on another writer, and what that writer commits
+                # meanwhile must not be printed
+                if cfg.auto_extract and budget.left() >= EXTRACT_MIN_LEFT:
+                    from .extract import extract
 
-                budget.step("extract")
-                extract(memory, ctx, prompt)
+                    budget.step("extract")
+                    extract(memory, ctx, prompt)
+
+            text = recall(memory, state, ctx, prompt, budget, after_search=extract_now)
         finally:
             state.close()
         return answer(event, text)
