@@ -120,7 +120,7 @@ def environ(cfg: Config, *, plugin: bool = False):
 class Memory:
     """The engine's MemoryStore and FactRetriever for one database, and the Embedder when search by meaning is on."""
 
-    def __init__(self, cfg: Config, db_path: Path, *, plugin: bool = False):
+    def __init__(self, cfg: Config, db_path: Path, *, plugin: bool = False, nowait: bool = False):
         from .engine import embeddings
         from .engine.retrieval import FactRetriever  # numpy and the dictionaries: only once a store is needed
         from .engine.store import MemoryStore
@@ -129,7 +129,8 @@ class Memory:
         self.journal_error = ""  # the last receipt failure, by kind (memory_experience recent)
         # dates in this machine's timezone ("today", recorded_on): without it they were UTC, and from midnight to 07:00
         # at UTC+7 "today" was yesterday (2026-10-31)
-        self.store = MemoryStore(db_path, default_trust=cfg.default_trust, hrr_dim=cfg.hrr_dim, tz=LocalTime())
+        self.store = MemoryStore(db_path, default_trust=cfg.default_trust, hrr_dim=cfg.hrr_dim, nowait=nowait,
+                                 tz=LocalTime())
         self.retriever = FactRetriever(self.store, temporal_decay_half_life=cfg.temporal_decay_half_life,
                                        hrr_weight=cfg.hrr_weight, hrr_dim=cfg.hrr_dim)
         self.embedding = embeddings.settings_from(cfg.embedding_config())
@@ -144,7 +145,7 @@ class Memory:
             self.rescoring = None
         if self.embedding is None:  # off: no vector made by an outside model stays in the file
             try:
-                dropped = self.store.drop_vectors()
+                dropped = self.store.drop_vectors(nowait=nowait)
                 if dropped:
                     logger.warning("holomem: search by meaning is off; deleted %d stored vectors", dropped)
             except Exception as exc:  # noqa: BLE001 - a busy file: the next open tries again
@@ -227,14 +228,14 @@ class _NoLock:
         return False
 
 
-def open_memory(cfg: Config, ctx: Context) -> Memory | None:
+def open_memory(cfg: Config, ctx: Context, *, nowait: bool = False) -> Memory | None:
     """The store for this context, or None: memory off (config problems) or no database in this scope."""
     if not cfg.usable:
         return None
     path = cfg.database_for(ctx.cwd or None)
     if path is None:
         return None
-    return Memory(cfg, path, plugin=ctx.plugin)
+    return Memory(cfg, path, plugin=ctx.plugin, nowait=nowait)
 
 
 def revision(fact: dict) -> tuple[int, str]:

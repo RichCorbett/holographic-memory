@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ from .recall import Budget, own_words, recall, trivial
 logger = logging.getLogger("holomem")
 EVENTS = {"user-prompt": "UserPromptSubmit", "session-start": "SessionStart"}
 EXTRACT_MIN_LEFT = 2.5  # seconds of the deadline auto_extract needs (it writes to the store)
+_STATE_OPEN_WAIT = 0.25  # seconds opening state.db may take (schema/migration wait bounded off hook budget)
 
 
 def _log_to_file(cfg: config.Config) -> None:
@@ -56,7 +58,7 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
         from .session import block
 
         budget.step("open")
-        memory = open_memory(cfg, ctx)
+        memory = open_memory(cfg, ctx, nowait=True)
         try:
             return answer(event, block(cfg, memory, scoped_out=cfg.scope == "project" and not ctx.cwd,
                                        client=client, cwd=ctx.cwd))
@@ -74,13 +76,20 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
     if is_greeting(prompt):
         return ""
     budget.step("open")
-    memory = open_memory(cfg, ctx)
+    memory = open_memory(cfg, ctx, nowait=True)
     if memory is None:
         return ""
     try:
-        from .state import State
+        from .rescore import RESERVE
+        from .state import State, _busy
 
-        state = State(cfg.state_path)
+        try:
+            state = State(cfg.state_path, wait=max(0.0, min(_STATE_OPEN_WAIT, budget.left() - RESERVE)))
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc):
+                raise
+            logger.warning("holomem: state.db busy at open; continuing without turn bookkeeping or optional endpoints")
+            state = None
         try:
             text = recall(memory, state, ctx, prompt, budget)
             # after recall: a sentence stored now is not handed back in the same turn
@@ -90,7 +99,8 @@ def run(event: str, client: str, payload: dict, cfg: config.Config, budget: Budg
                 budget.step("extract")
                 extract(memory, ctx, prompt)
         finally:
-            state.close()
+            if state is not None:
+                state.close()
         return answer(event, text)
     finally:
         memory.close()

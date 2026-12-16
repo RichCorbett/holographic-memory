@@ -142,8 +142,24 @@ class DuplicateContentError(ValueError):
         self.fact_id = fact_id
 
 
+_READ_REQUIRED_COLUMNS = {
+    "facts": frozenset({
+        "fact_id", "content", "category", "tags", "trust_score",
+        "retrieval_count", "helpful_count", "created_at", "updated_at", "hrr_vector",
+    }),
+    "entities": frozenset({"entity_id", "name", "entity_type", "aliases"}),
+    "fact_entities": frozenset({"fact_id", "entity_id"}),
+}
+_READ_REQUIRED_TABLES = frozenset({"facts_fts"})
+
+
 def _clamp_trust(value: float) -> float:
     return max(0.0, min(1.0, value))
+
+
+def _busy(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) if code is not None else "locked" in str(exc)
 
 
 def _check_versions_conn(conn: sqlite3.Connection) -> None:
@@ -196,8 +212,17 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
     _shared: dict = {}
     _shared_guard = threading.Lock()
 
+    def _open_entry(self, timeout: float) -> dict:
+        self._preflight_ro(timeout)
+        # Autocommit outside explicit transactions (_tx): a failed statement never leaves a dangling write lock.
+        conn = sqlite3.connect(self._key, check_same_thread=False, timeout=timeout, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.create_function("hfold", 1, fold, deterministic=True)
+        conn.execute("PRAGMA secure_delete = ON")  # freed pages and cells are zeroed: forgotten text leaves no copy
+        return {"conn": conn, "lock": threading.RLock(), "refs": 0, "ready": False, "migrated": False, "generation": 0}
+
     def __init__(self, db_path: "str | Path | None" = None, default_trust: float = 0.5, hrr_dim: int = 1024, *,
-                 migrate: bool = True, tz=None) -> None:
+                 migrate: bool = True, nowait: bool = False, tz=None) -> None:
         if db_path is None:
             db_path = str(home() / "memory_store.db")
         self.db_path = Path(db_path).expanduser()
@@ -206,24 +231,23 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         self._hrr_available = hrr.has_numpy()
         self.tz = tz  # local dates of the history (recorded_on, "today"); None = UTC
         self._init_with_migrate = False
+        self._nowait_handle = bool(nowait)
+        self._migrate_allowed = bool(migrate)
         try:  # resolve() so symlinked/relative paths to the same file share ONE connection
             self._key = str(self.db_path.resolve())
         except OSError:
             self._key = str(self.db_path)
-        with MemoryStore._shared_guard:
-            entry = MemoryStore._shared.get(self._key)
-            if entry is None:
-                self._preflight_ro(10.0)
-                # Autocommit outside explicit transactions (_tx): a failed statement never leaves a dangling
-                # transaction holding the write lock.
-                conn = sqlite3.connect(self._key, check_same_thread=False, timeout=10.0, isolation_level=None)
-                conn.row_factory = sqlite3.Row
-                conn.create_function("hfold", 1, fold, deterministic=True)
-                conn.execute("PRAGMA secure_delete = ON")  # freed pages and cells are zeroed: forgotten text leaves no copy
-                entry = MemoryStore._shared[self._key] = {"conn": conn, "lock": threading.RLock(), "refs": 0, "ready": False,
-                                                          "migrated": False, "generation": 0}
-            entry["refs"] += 1
-            self._entry, self._conn, self._lock = entry, entry["conn"], entry["lock"]
+        if nowait:
+            # No-wait readers keep their own connection lifetime so a sibling writer never overwrites busy_timeout.
+            entry = self._open_entry(0.0)
+            entry["refs"] = 1
+        else:
+            with MemoryStore._shared_guard:
+                entry = MemoryStore._shared.get(self._key)
+                if entry is None:
+                    entry = MemoryStore._shared[self._key] = self._open_entry(10.0)
+                entry["refs"] += 1
+        self._entry, self._conn, self._lock = entry, entry["conn"], entry["lock"]
         with self._lock:  # schema initialised once per shared connection; migrated by the first writer
             try:
                 self._check_versions()
@@ -249,10 +273,47 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                     self._drop_orphan_vectors()  # facts an older version deleted while this process held the file
                     self.drop_orphan_confirmations()  # the same for confirmations (review 2026-10-15)
                     self.scrub()  # a forget whose file rewrite another process blocked: retried by every writer open
+            except sqlite3.OperationalError as exc:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                if not (nowait and _busy(exc) and self._readable_compat()):
+                    self.close()
+                    raise
+                logger.debug("holographic: open write deferred (store busy)")
             except BaseException:
                 self.close()  # drop our reference; a broken connection must not stay registered
                 raise
         _restrict_permissions(self.db_path)
+
+    @contextlib.contextmanager
+    def _nowait(self):
+        """Busy timeout 0 for the block, restored after (preserving any non-default timeout)."""
+        if self._nowait_handle:
+            yield
+            return
+        timeout = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self._conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            yield
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
+
+    def _readable_compat(self) -> bool:
+        """Affirmative nonblocking compatibility check for a nowait open whose setup hit an external lock."""
+        try:
+            self._check_versions()
+            tables = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not ((set(_READ_REQUIRED_COLUMNS) | _READ_REQUIRED_TABLES) <= tables):
+                return False
+            for table, cols in _READ_REQUIRED_COLUMNS.items():
+                present = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                if not (cols <= present):
+                    return False
+            if self.history_ready() and "fact_versions" not in tables:
+                return False
+            return True
+        except sqlite3.OperationalError:
+            return False
 
     def _preflight_ro(self, timeout: float) -> None:
         """Probe existing stores with WAL-aware ``?mode=ro`` before opening RW so a refused crashed-WAL open does not
@@ -673,13 +734,17 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         with self._tx():
             self._write("DELETE FROM fact_embeddings WHERE fact_id NOT IN (SELECT fact_id FROM facts)")
 
-    def drop_vectors(self) -> int:
+    def drop_vectors(self, *, nowait: bool = False) -> int:
         """Delete every vector (search by meaning is off: nothing derived from the facts by an outside model stays in
         the file). Returns how many there were."""
         with self._lock:
-            if not self._entry.get("migrated") or not self._one("SELECT 1 FROM fact_embeddings LIMIT 1"):
+            if not self._migrate_allowed:
                 return 0
-            with self._tx():
+            if not self._one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fact_embeddings'"):
+                return 0
+            if not self._one("SELECT 1 FROM fact_embeddings LIMIT 1"):
+                return 0
+            with self._nowait() if nowait else contextlib.nullcontext(), self._tx():
                 return max(self._write("DELETE FROM fact_embeddings").rowcount, 0)
 
     def list_facts(self, category: str | None = None, min_trust: float = 0.0, limit: int = 50) -> list[dict]:
@@ -744,8 +809,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
                 if isinstance(i, int) and not isinstance(i, bool) and isinstance(n, int) and n > 0]
         if not rows:
             return True
-        with self._lock:
-            self._conn.execute("PRAGMA busy_timeout = 0")
+        with self._lock, self._nowait():
             try:
                 before = self._conn.total_changes
                 with self._tx():
@@ -755,8 +819,6 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             except sqlite3.OperationalError as exc:
                 logger.debug("holographic: recall counts deferred (%s)", error_kind(exc))
                 return False
-            finally:
-                self._conn.execute("PRAGMA busy_timeout = 10000")
 
     def record_feedback(self, fact_id: int, helpful: bool) -> dict:
         """Adjust trust asymmetrically: helpful -> +0.05 and helpful_count += 1; unhelpful -> -0.10.
@@ -907,6 +969,13 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
 
     def close(self) -> None:
         """Release this instance's reference; the connection closes with the last holder. Idempotent."""
+        if getattr(self, "_nowait_handle", False):
+            entry = getattr(self, "_entry", None)
+            if entry is None:
+                return
+            self._entry = None
+            entry["conn"].close()
+            return
         with MemoryStore._shared_guard:
             entry = getattr(self, "_entry", None)
             if entry is None:
