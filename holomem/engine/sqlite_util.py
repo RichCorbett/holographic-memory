@@ -32,7 +32,7 @@ def _warn_once(label: str, message: str, *args) -> None:
 
 
 def apply_wal_with_fallback(conn: sqlite3.Connection, *, db_label: str = "memory_store.db",
-                            require_wal: bool = False) -> str:
+                            require_wal: bool = False, before_promote=None) -> str:
     """The journal mode the connection ends up in; WAL only where it is safe (see the module docstring)."""
     try:
         current = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
@@ -48,6 +48,8 @@ def apply_wal_with_fallback(conn: sqlite3.Connection, *, db_label: str = "memory
             raise sqlite3.OperationalError(f"WAL refused for {db_label}: SQLite {sqlite3.sqlite_version} has the "
                                            "WAL-reset bug")
         return current
+    if before_promote is not None:
+        before_promote()
     try:
         return str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
     except sqlite3.OperationalError as exc:
@@ -67,3 +69,17 @@ def add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl
         if "duplicate column name" in str(exc).lower():
             return False
         raise
+
+
+def exec_ddl(conn: sqlite3.Connection, script: str) -> None:
+    """Execute a multi-statement DDL *script* without ``executescript()``'s implicit commit."""
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            sql = statement.strip()
+            if sql:
+                conn.execute(sql)
+            statement = ""
+    if statement.strip():
+        conn.execute(statement.strip())

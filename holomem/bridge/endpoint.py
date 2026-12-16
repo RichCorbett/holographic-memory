@@ -312,15 +312,17 @@ def _probe(db: Path, pair: str) -> dict | None:
     except sqlite3.Error:
         return None
     try:
-        rows = dict(con.execute("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)",
-                                ("history_schema", "bridge_store_id", f"bridge_role:{pair}", "hrr_dim")).fetchall())
+        rows = dict(con.execute("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, ?)",
+                                ("schema_version", "history_schema", "bridge_store_id", f"bridge_role:{pair}",
+                                 "hrr_dim")).fetchall())
     except sqlite3.DatabaseError:  # not a database, or no meta table
         return None
     finally:
         con.close()
     dim = (rows.get("hrr_dim") or "").strip()
-    return {"history": rows.get("history_schema"), "base_id": rows.get("bridge_store_id"),
-            "role": rows.get(f"bridge_role:{pair}"), "hrr_dim": int(dim) if dim.isdigit() and int(dim) > 0 else None}
+    return {"schema": rows.get("schema_version"), "history": rows.get("history_schema"),
+            "base_id": rows.get("bridge_store_id"), "role": rows.get(f"bridge_role:{pair}"),
+            "hrr_dim": int(dim) if dim.isdigit() and int(dim) > 0 else None}
 
 
 def _may_create(db: Path, pair: str, found: dict | None) -> bool:
@@ -379,8 +381,12 @@ def _is_main(db: Path) -> bool:
 
 def _too_new(found: dict) -> bool:
     from ..engine.history import HISTORY_SCHEMA_VERSION
+    from ..engine.store import SCHEMA_VERSION
 
-    value = (found["history"] or "").strip()
+    schema = (found.get("schema") or "").strip()
+    if schema.isdigit() and int(schema) > SCHEMA_VERSION:
+        return True
+    value = (found.get("history") or "").strip()
     return value.isdigit() and int(value) > HISTORY_SCHEMA_VERSION
 
 
