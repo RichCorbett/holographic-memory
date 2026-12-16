@@ -258,3 +258,109 @@ def test_memory_add_refuses_unknown_origin(mcp, bad_origin):
     assert is_error and "origin" in answer.get("error", "").lower(), answer
     found, _ = mcp.call("memory_search", query="GitHub Actions")
     assert found["count"] == 0
+
+
+def test_related_finds_facts_under_an_entity_alias(mcp, tmp_path):
+    """memory_related and FactRetriever.related must resolve an entity alias just as probe does."""
+    from holomem.engine.retrieval import FactRetriever
+    from holomem.engine.store import MemoryStore
+
+    fid = add(mcp, "The billing service runs on PostgreSQL in production", entities=["PostgreSQL"])
+    answered, is_error = call(mcp, "memory_entity", {"action": "alias", "name": "PostgreSQL", "other": "PGSQL"})
+    assert not is_error, answered
+    found, is_error = mcp.call("memory_related", entity="PGSQL")
+    assert not is_error and [r["fact_id"] for r in found["results"]] == [fid]
+
+    store = MemoryStore(tmp_path / "direct.db")
+    try:
+        direct_id = store.add_fact_status("The billing service runs on PostgreSQL in production",
+                                          entities=["PostgreSQL"])[0]
+        store.add_alias("PostgreSQL", "PGSQL")
+        assert [r["fact_id"] for r in FactRetriever(store).related("PGSQL")] == [direct_id]
+    finally:
+        store.close()
+
+
+def test_related_fallback_preserves_literal_matches_with_and_without_numpy(tmp_path, monkeypatch):
+    """On fallback (no numpy, or no usable HRR vectors), related keeps alias hits and still finds literal matches."""
+    from holomem.engine import holographic as hrr
+    from holomem.engine.retrieval import FactRetriever
+    from holomem.engine.store import MemoryStore
+
+    store = MemoryStore(tmp_path / "fallback.db")
+    try:
+        literal_id = store.add_fact("Our pgsql backup schedule runs nightly.", category="ops")
+        alias_id = store.add_fact_status("Primary customer records live in PostgreSQL.",
+                                         category="infra", entities=["PostgreSQL"])[0]
+        store.add_alias("PostgreSQL", "PGSQL")
+        retriever = FactRetriever(store)
+
+        # Case 1: no usable HRR vectors while numpy may still be available.
+        store._write("UPDATE facts SET hrr_vector = NULL")
+        assert [r["fact_id"] for r in retriever.related("PGSQL", category="ops")] == [literal_id]
+        assert [r["fact_id"] for r in retriever.related("PGSQL")] == [alias_id, literal_id]
+
+        # Case 2: numpy disabled.
+        monkeypatch.setattr(hrr, "has_numpy", lambda: False)
+        assert [r["fact_id"] for r in retriever.related("PGSQL", category="ops")] == [literal_id]
+        assert [r["fact_id"] for r in retriever.related("PGSQL")] == [alias_id, literal_id]
+    finally:
+        store.close()
+
+
+def test_related_tops_up_unvectored_literal_matches_with_filters_and_limit(tmp_path):
+    """Finding 5: partial HRR vector coverage must preserve HRR-scored order, fill unused
+    slots with deduplicated unvectored literal matches, and respect category, min_trust, and limit."""
+    from holomem.engine.retrieval import FactRetriever
+    from holomem.engine.store import MemoryStore
+
+    store = MemoryStore(tmp_path / "partial.db")
+    try:
+        ops_id = store.add_fact_status("Our pgsql backup schedule runs nightly.", category="ops", trust=0.95)[0]
+        ops2_id = store.add_fact_status(
+            "Secondary pgsql standby replica runs nightly.", category="ops", trust=0.75
+        )[0]
+        infra_id = store.add_fact_status(
+            "The service uses a relational database.", entities=["PostgreSQL"], category="infra", trust=0.9
+        )[0]
+        low_trust_id = store.add_fact_status(
+            "Another pgsql note below threshold.", category="ops", trust=0.2
+        )[0]
+        vec_literal_id = store.add_fact_status(
+            "Primary pgsql cluster runs on nvme.", entities=["PostgreSQL"], category="ops", trust=0.85
+        )[0]
+        store.add_alias("PostgreSQL", "PGSQL")
+        # Clear HRR vectors on three facts so store has partial vector coverage
+        store._conn.execute(
+            "UPDATE facts SET hrr_vector = NULL WHERE fact_id IN (?, ?, ?)", (ops_id, ops2_id, low_trust_id)
+        )
+        retriever = FactRetriever(store)
+
+        all_ids = [f["fact_id"] for f in retriever.related("PGSQL", limit=10)]
+        assert ops_id in all_ids
+        assert ops2_id in all_ids
+        assert infra_id in all_ids
+        assert vec_literal_id in all_ids
+        assert low_trust_id not in all_ids
+        assert len(all_ids) == len(set(all_ids))  # no duplicate vec_literal_id
+        # Scored HRR order is preserved ahead of unvectored fallback matches even when ops_id has higher trust
+        assert all_ids.index(infra_id) < all_ids.index(ops_id)
+        assert all_ids.index(vec_literal_id) < all_ids.index(ops_id)
+
+        ops_only = [f["fact_id"] for f in retriever.related("PGSQL", category="ops", limit=10)]
+        assert ops_only == [vec_literal_id, ops_id, ops2_id]
+
+        ops_limited = [f["fact_id"] for f in retriever.related("PGSQL", category="ops", limit=2)]
+        assert ops_limited == [vec_literal_id, ops_id]
+
+        limited = [f["fact_id"] for f in retriever.related("PGSQL", limit=2)]
+        assert len(limited) == 2
+        assert ops_id not in limited  # two HRR-scored facts fill limit=2 before fallback runs
+
+        high_trust = [f["fact_id"] for f in retriever.related("PGSQL", min_trust=0.88, limit=10)]
+        assert vec_literal_id not in high_trust
+        assert infra_id in high_trust
+        assert ops_id in high_trust
+        assert ops2_id not in high_trust
+    finally:
+        store.close()

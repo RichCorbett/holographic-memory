@@ -705,27 +705,60 @@ class FactRetriever:
             lexical = [f for f in lexical if f["fact_id"] in allowed]
         return self._rerank(" ".join(names), lexical, limit)
 
-    def related(self, entity: str, category: str | None = None, limit: int = 10, min_trust: float = 0.3) -> list[dict]:
-        """Facts structurally connected to an entity (the entity's atom unbinds to a role), above a noise floor.
-        Keyword search without numpy, vectors, or any fact over the floor."""
-        if not hrr.has_numpy():
+    def _entity_atoms(self, entity: str) -> list:
+        """HRR atoms for *entity* and any canonical names whose alias resolves to it."""
+        names = {entity.strip().lower()}
+        ids = self.store.entity_ids(entity)
+        if ids:
+            placeholders = ",".join("?" * len(ids))
+            for row in self.store.read(f"SELECT name FROM entities WHERE entity_id IN ({placeholders})", ids):
+                names.add(row[0].strip().lower())
+        return [self._atom(name) for name in sorted(names) if name]
+
+    def _related_fallback(self, entity: str, category: str | None, limit: int, min_trust: float) -> list[dict]:
+        """Fallback for related(): alias-linked facts first, topped up with deduplicated literal matches."""
+        ids = self.store.entity_ids(entity)
+        if not ids:
             return self.search(entity, category=category, min_trust=min_trust, limit=limit)
-        entity_vec = self._atom(entity.strip().lower())  # bare atom, not role-bound: ANY structural match
+        hits = self._linked_facts([ids], category, min_trust, limit)
+        if len(hits) < limit:
+            seen = {fact["fact_id"] for fact in hits}
+            for fact in self.search(entity, category=category, min_trust=min_trust, limit=limit):
+                if fact["fact_id"] not in seen:
+                    hits.append(fact)
+                    seen.add(fact["fact_id"])
+                    if len(hits) >= limit:
+                        break
+        return hits
+
+    def related(self, entity: str, category: str | None = None, limit: int = 10, min_trust: float = 0.3) -> list[dict]:
+        """Facts structurally connected to an entity (including resolved aliases), above a noise floor.
+        Without numpy, vectors, or any fact over the floor: alias-linked facts plus deduplicated keyword matches."""
+        if not hrr.has_numpy():
+            return self._related_fallback(entity, category=category, limit=limit, min_trust=min_trust)
+        entity_vecs = self._entity_atoms(entity)  # bare atoms, not role-bound: ANY structural match
         roles = (self._atom(_ROLE_ENTITY), self._atom(_ROLE_CONTENT))  # loop-invariant: encode once
         floor = _related_floor(self.hrr_dim)
-        scored = []
+        scored, checked, missing = [], set(), False
         for row in self._vector_rows(category, min_trust):
             fact = dict(row)
             fact_vec = self._phases(fact.pop("hrr_vector"))
             if fact_vec is None:
+                missing = True
                 continue
-            sim = max(hrr.similarity(hrr.unbind(fact_vec, entity_vec), role) for role in roles)
+            checked.add(fact["fact_id"])
+            sim = max((hrr.similarity(hrr.unbind(fact_vec, ev), role) for ev in entity_vecs for role in roles),
+                      default=0.0)
             if sim >= floor:
                 fact["score"] = _shift(sim) * fact["trust_score"]
                 scored.append(fact)
         if not scored:
-            return self.search(entity, category=category, min_trust=min_trust, limit=limit)
-        return sorted(scored, key=lambda x: x["score"], reverse=True)[:limit]
+            return self._related_fallback(entity, category=category, limit=limit, min_trust=min_trust)
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        if len(scored) < limit and (missing or self._has_unvectored(category, min_trust)):
+            extra = self._related_fallback(entity, category=category, limit=limit + len(checked), min_trust=min_trust)
+            scored.extend(f for f in extra if f["fact_id"] not in checked)
+        return scored[:limit]
 
     def contradict(self, category: str | None = None, threshold: float = 0.3, limit: int = 10,
                    min_trust: float = 0.0) -> list[dict]:
@@ -806,11 +839,19 @@ class FactRetriever:
                 pairs.update((a, b) for n, a in enumerate(members) for b in members[n + 1:])
         return pairs
 
+    def _related_where(self, vector_sql: str, category: str | None, min_trust: float) -> tuple[str, list]:
+        where = f"WHERE {vector_sql} AND trust_score >= ?" + (" AND category = ?" if category else "")
+        return where, [min_trust] + ([category] if category else [])
+
+    def _has_unvectored(self, category: str | None, min_trust: float = 0.0) -> bool:
+        """Whether any eligible fact lacks an HRR vector and therefore needs the literal fallback."""
+        where, params = self._related_where("hrr_vector IS NULL", category, min_trust)
+        return bool(self.store.read(f"SELECT 1 FROM facts {where} LIMIT 1", params))
+
     def _vector_rows(self, category: str | None, min_trust: float = 0.0) -> list:
         """All facts that carry an HRR vector and pass the trust filter, optionally within a category."""
-        where = "WHERE hrr_vector IS NOT NULL AND trust_score >= ?" + (" AND category = ?" if category else "")
-        return self.store.read(f"SELECT {_FACT_COLUMNS}, hrr_vector FROM facts {where}",
-                               [min_trust] + ([category] if category else []))
+        where, params = self._related_where("hrr_vector IS NOT NULL", category, min_trust)
+        return self.store.read(f"SELECT {_FACT_COLUMNS}, hrr_vector FROM facts {where}", params)
 
     def _fts_candidates(self, query: str, category: str | None, min_trust: float, limit: int,
                         corpus: _Corpus | None = None) -> list[dict]:
