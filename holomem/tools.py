@@ -490,7 +490,8 @@ class Tools:
         content = a["content"]
         if not isinstance(content, str) or not content.strip():
             raise Refusal("content must be a non-empty sentence")
-        self._screen(content, "stored", person=a.get("origin") in _PERSON)
+        origin = _origin(a)
+        self._screen(content, "stored", person=origin in _PERSON)
         words = self._keyword_check(a, "stored")
         content = content.strip()
         store = self.store
@@ -507,7 +508,6 @@ class Tools:
                                 "hint": f"Fact #{past['fact_id']} said exactly this until {until}. If it holds again, "
                                         f"memory_change {{fact_id: {past['fact_id']}, content}} keeps one history."},
                                a.get("keywords"), store.fact_tags(past["fact_id"]))
-        origin = a.get("origin") or None
         fact_id, created = store.add_fact_status(content, category=a.get("category") or "general",
                                                  tags=join_tags("", words), entities=_entities(a),
                                                  valid_from=a.get("valid_from"), trust=store.start_trust(origin),
