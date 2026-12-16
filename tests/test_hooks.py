@@ -18,6 +18,7 @@ Requirements (recall before a turn, the prefetch):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -299,3 +300,25 @@ def test_a_hook_that_gives_up_says_where_its_time_went(home):
     step, trail = found.groups()
     took = dict((name, float(seconds)) for name, seconds in re.findall(r"(\w+) (\d+\.\d+) s", trail))
     assert step in took and took[step] >= 1.0, log  # the step it was stuck in took the deadline
+
+
+def test_log_to_file_does_not_duplicate_handlers(home, monkeypatch):
+    """Repeated calls to hooks._log_to_file for the same path keep a single FileHandler."""
+    from holomem import config, hooks
+
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    cfg = config.load()
+    log = logging.getLogger("holomem")
+    before = list(log.handlers)
+    try:
+        hooks._log_to_file(cfg)
+        hooks._log_to_file(cfg)
+        hooks._log_to_file(cfg)
+        added = [h for h in log.handlers if h not in before]
+    finally:
+        for handler in list(log.handlers):
+            if handler not in before:
+                log.removeHandler(handler)
+                handler.close()
+    assert len(added) == 1, len(added)
