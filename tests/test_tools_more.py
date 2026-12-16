@@ -190,6 +190,35 @@ def test_the_store_follows_the_clock_change_without_a_restart(tmp_path):
     assert repeated == [["01:30:00", 0, 1793521800], ["01:30:00", 1, 1793525400]]
 
 
+def test_localtime_tzname_matches_utcoffset_across_clock_change(tmp_path):
+    """LocalTime.tzname(dt) formats dt's own offset across DST and repeated autumn hours, not current wall clock."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent("""
+        import json, sys, datetime
+        sys.path.insert(0, sys.argv[1])
+        from holomem.memory import LocalTime
+        tz = LocalTime()
+        print(json.dumps([datetime.datetime.fromtimestamp(t, tz).tzname()
+                          for t in (1783000000, 1767000000)]))  # July and December 2026
+        print(json.dumps([datetime.datetime.fromtimestamp(t, tz).tzname()
+                          for t in (1793521800, 1793525400)]))  # 2026-11-01 01:30 PDT, then 01:30 PST
+        assert isinstance(tz.tzname(None), str) and len(tz.tzname(None)) == 5
+    """)
+    zone = "PST8PDT" if os.name == "nt" else "PST8PDT,M3.2.0,M11.1.0"
+    env = {**os.environ, "TZ": zone, "HOLOMEM_HOME": str(tmp_path / "holo")}
+    done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(__file__).resolve().parent.parent)],
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 0, done.stderr[-1500:]
+    seasonal, repeated = (json.loads(line) for line in done.stdout.splitlines())
+    assert seasonal == ["-0700", "-0800"]
+    assert repeated == ["-0700", "-0800"]
+
+
 def test_dates_take_today_and_yesterday_as_the_tools_promise(mcp):
     """The tools' schema says a date is "YYYY-MM-DD, 'today' or 'yesterday'"; an agent that believes it must not get
     an error on its first write (seen 2026-10-30: valid_from "today" was refused). Any case, spaces around."""

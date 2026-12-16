@@ -98,7 +98,11 @@ class LocalTime(datetime.tzinfo):
         return None
 
     def tzname(self, dt: datetime.datetime | None) -> str:
-        return time.strftime("%z", time.localtime())
+        offset = int(self.utcoffset(dt).total_seconds())
+        sign = "+" if offset >= 0 else "-"
+        mins, secs = divmod(abs(offset), 60)
+        hours, mins = divmod(mins, 60)
+        return f"{sign}{hours:02d}{mins:02d}" if not secs else f"{sign}{hours:02d}{mins:02d}{secs:02d}"
 
 
 # The Claude Code plugin's option embedding_api_key (userConfig, sensitive: kept in the system's secure storage), as
