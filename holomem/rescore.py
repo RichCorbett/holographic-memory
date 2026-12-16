@@ -131,7 +131,7 @@ class Rescoring:
 
     def callable(self, state, budget=None) -> bool:
         """Whether a call may be made now: the address accepted, no pause in state.db, time enough."""
-        return not self.unavailable and (state is None or state.backoff(self.name) is None) \
+        return not self.unavailable and state is not None and not state.paused(self.name) \
             and self.timeout(budget) >= MIN_TIMEOUT
 
     def fitting(self, state, query: str, documents: list[str], timeout: float) -> int:
@@ -161,7 +161,10 @@ class Rescoring:
         if self.unavailable:
             self.last = "skipped: unavailable"
             return None
-        if state is not None and state.backoff(self.name) is not None:
+        if state is None:
+            self.last = "skipped: state unavailable"
+            return None
+        if state.paused(self.name):
             self.last = "skipped: paused"
             return None
         timeout = self.timeout(budget)

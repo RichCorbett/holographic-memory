@@ -187,7 +187,7 @@ def _named_off_topic(fact: dict, meaning) -> bool:
     return meaning.z(fact_id) < _LONE_WORD_MIN_Z
 
 
-def _meaning(memory: Memory, state: State, query: str, whole: str, budget: Budget):
+def _meaning(memory: Memory, state: State | None, query: str, whole: str, budget: Budget):
     """(the message's closeness to the facts or None, down): None when off, paused after a failure, nothing to
     compare, or less time left than embedding_timeout and the reserve; *down* when search by meaning is on but could
     not answer this turn (the endpoint failed or is paused, no time was left), not when there was nothing to ask or
@@ -195,7 +195,7 @@ def _meaning(memory: Memory, state: State, query: str, whole: str, budget: Budge
     meaning for every hook process for _EMBED_PAUSE_SECONDS."""
     if memory.embedder is None:
         return None, False
-    if state.paused(EMBED_PAUSE):
+    if state is None or state.paused(EMBED_PAUSE):
         return None, True
     if budget.left() - RESERVE < memory.embedding.timeout:
         logger.warning("holomem: search by meaning skipped, %.1f s left (%s)", budget.left(), budget.trail())
@@ -207,7 +207,7 @@ def _meaning(memory: Memory, state: State, query: str, whole: str, budget: Budge
     return meaning, False
 
 
-def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budget | None = None) -> str:
+def recall(memory: Memory, state: State | None, ctx: Context, prompt: str, budget: Budget | None = None) -> str:
     """The block for this prompt, "" when nothing is relevant."""
     from .engine.screen import _recall_problem, _role_prompt, _sendable
 
@@ -216,13 +216,17 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
     query = (prompt or "")[:_QUERY_CHARS]
     session = f"{ctx.client}|{ctx.session_id}|{memory.path}"
     budget.step("turn")
-    turn = state.next_turn(session, wait=max(0.0, min(_TURN_WAIT, budget.left() - RESERVE)))
-    seen = state.seen(session)
+    if state is None:
+        turn, seen = None, {}
+    else:
+        turn_deadline = time.monotonic() + max(0.0, min(_TURN_WAIT, budget.left() - RESERVE))
+        turn = state.next_turn(session, wait=max(0.0, turn_deadline - time.monotonic()))
+        seen = {} if turn is None else state.seen(session, wait=max(0.0, turn_deadline - time.monotonic()))
     trace = journal.Trace(cfg.experience and cfg.experience_trace)
 
     def admissible(fact: dict) -> bool:
         last = seen.get(revision(fact))
-        if last is not None and turn - last <= cfg.prefetch_repeat_turns:
+        if turn is not None and last is not None and turn - last <= cfg.prefetch_repeat_turns:
             trace.observe("rejected_repeat", [fact])
             return False
         if _recall_problem(fact.get("content", "")) is not None or _role_prompt(fact.get("content", "")):
@@ -336,8 +340,9 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
         if not fresh:
             return ""
     # only what goes in counts as recalled; bookkeeping: another process holding state.db costs the repeat window
-    if not state.remember(session, [revision(f) for f in fresh], turn,
-                          wait=max(0.0, min(_REMEMBER_WAIT, budget.left() - _REMEMBER_SPARE))):
+    if state is None or turn is None or not state.remember(
+            session, [revision(f) for f in fresh], turn,
+            wait=max(0.0, min(_REMEMBER_WAIT, budget.left() - _REMEMBER_SPARE))):
         logger.warning("holomem: recalled facts not noted (state.db busy); they may repeat before their time")
     try:  # without waiting on another process's write lock (busy timeout 0): a busy store loses a count, never the
         store.add_retrieval_counts({f["fact_id"]: 1 for f in fresh})  # recall (record_retrievals waited 10 s)

@@ -731,3 +731,158 @@ def test_drop_vectors_after_deferred_nowait_migration_still_deletes_vectors(home
             mem.close()
         if nw is not None:
             nw.close()
+
+
+def test_locked_state_db_before_open_still_delivers_recall(home):
+    """A readable fact store still delivers recall within budget even when state.db holds BEGIN EXCLUSIVE before open."""
+    from holomem.state import State
+
+    (fid,) = _seed_billing(home, "hook_deadline_seconds = 3.5\n")
+    State(home / "state.db").close()
+
+    with hold_lock(home / "state.db", mode="EXCLUSIVE"):
+        proc, elapsed = _run_timed_hook(home)
+
+    assert proc.returncode == 0
+    assert f"#{fid}" in context(proc)
+    assert elapsed < 2.5, elapsed  # ~0.65s idle (incl. 0.25s open wait) -> ~3.8x margin (vs 5s state lock)
+    if (home / "holomem.log").exists():
+        assert "still in open" not in (home / "holomem.log").read_text(encoding="utf-8")
+
+
+def test_partial_state_db_under_shared_reader_delivers_recall_and_recovers(home):
+    """Finding 2a: missing rerank_speed_name + a held shared reader delivers local recall cleanly and upgrades once released."""
+    from holomem.state import State
+
+    (fid,) = _seed_billing(home, "hook_deadline_seconds = 3.5\n")
+    state_path = home / "state.db"
+    State(state_path).close()
+
+    reader = sqlite3.connect(state_path, isolation_level=None)
+    reader.execute("DROP INDEX rerank_speed_name")
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM turns").fetchall()
+    try:
+        proc, elapsed = _run_timed_hook(home)
+        assert proc.returncode == 0
+        assert f"#{fid}" in context(proc)
+        assert elapsed < 2.5, elapsed  # ~0.65s idle (incl. 0.25s open wait) -> ~3.8x margin (vs 5s state lock)
+
+        # No dangling writer lock left behind: another connection can still read immediately.
+        probe = sqlite3.connect(state_path, isolation_level=None, timeout=0.0)
+        try:
+            probe.execute("BEGIN")
+            probe.execute("SELECT * FROM turns").fetchall()
+            probe.execute("ROLLBACK")
+        finally:
+            probe.close()
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+
+    repaired = State(state_path)
+    try:
+        idx = repaired._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'rerank_speed_name'"
+        ).fetchone()
+        assert idx is not None
+    finally:
+        repaired.close()
+
+
+@contextlib.contextmanager
+def _failing_endpoint():
+    """Spin up a local HTTP server returning 500 and recording each request path."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            requests.append(self.path)
+            self.send_response(500)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", requests
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("endpoint_kind", ["rerank", "embeddings"])
+def test_busy_state_db_skips_paused_optional_endpoint_and_delivers_local_recall(home, endpoint_kind, monkeypatch):
+    """Findings 2b/4: pause setup runs deterministically with an untimed Budget(), then a locked state.db skips the
+    paused endpoint and delivers local recall within budget."""
+    from holomem import config
+    from holomem.memory import Context, open_memory
+    from holomem.recall import EMBED_PAUSE, Budget, recall
+    from holomem.state import State
+
+    with _failing_endpoint() as (base_url, requests):
+        if endpoint_kind == "rerank":
+            cfg_text = (
+                "hook_deadline_seconds = 3.5\n"
+                "rerank = true\n"
+                f'rerank_url = "{base_url}/v1/rerank"\n'
+                "rerank_timeout = 1.0\n"
+            )
+            extra_facts = [("The billing service deploys to prod with docker.", [])]
+        else:
+            cfg_text = (
+                "hook_deadline_seconds = 3.5\n"
+                "embeddings = true\n"
+                f'embedding_url = "{base_url}/v1"\n'
+                'embedding_model = "text-embedding-3-small"\n'
+                "embedding_timeout = 1.0\n"
+            )
+            extra_facts = []
+        (fid, *_) = _seed_billing(home, cfg_text, extra_facts=extra_facts)
+        monkeypatch.setenv("HOLOMEM_HOME", str(home))
+        cfg = config.load(home / "config.toml")
+        if endpoint_kind == "embeddings":
+            from holomem.engine import embeddings
+
+            emb_settings = embeddings.settings_from(cfg.embedding_config())
+            conn = sqlite3.connect(home / "memory_store.db", isolation_level=None)
+            try:
+                conn.execute(
+                    "INSERT INTO fact_embeddings (fact_id, model, text_hash, vector) VALUES (?, ?, ?, ?)",
+                    (fid, emb_settings.tag, embeddings.text_hash(_BILLING_FACT), embeddings.to_blob([1.0, 0.0, 0.0, 0.0])),
+                )
+            finally:
+                conn.close()
+
+        # Deterministically establish and verify the endpoint pause outside the timed hook deadline.
+        mem = open_memory(cfg, Context(client="claude-code", session_id="s1"))
+        st = State(cfg.state_path)
+        try:
+            out1 = recall(mem, st, Context(client="claude-code", session_id="s1"), _BILLING_ASK, Budget())
+            assert f"#{fid}" in out1
+            assert len(requests) == 1
+            pause_name = EMBED_PAUSE if endpoint_kind == "embeddings" else mem.rescoring.name
+            assert st.backoff(pause_name) is not None
+
+            out2 = recall(mem, st, Context(client="claude-code", session_id="s2"), _BILLING_ASK, Budget())
+            assert f"#{fid}" in out2
+            assert len(requests) == 1
+        finally:
+            st.close()
+            mem.close()
+
+        # Real locked hook subprocess: state.db holds BEGIN EXCLUSIVE, skips paused endpoint, delivers local recall fast.
+        with hold_lock(home / "state.db", mode="EXCLUSIVE"):
+            p3, elapsed = _run_timed_hook(home, session="s3")
+        assert p3.returncode == 0
+        assert f"#{fid}" in context(p3)
+        assert len(requests) == 1
+        assert elapsed < 2.5, elapsed  # ~0.60s idle (incl. 0.25s open wait) -> ~4.1x margin (vs 5s state lock)
