@@ -1033,6 +1033,7 @@ class HistoryMixin:
             timeout = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
             self._conn.execute("PRAGMA busy_timeout = 0")
             try:
+                self._check_versions()
                 self._conn.execute("VACUUM")
                 busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 if busy is not None and busy[0]:

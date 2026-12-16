@@ -133,8 +133,13 @@ def test_race_at_migrate_entry_leaves_tables_and_markers_untouched(tmp_path):
                 racer.close()
             super()._migrate()
 
-    with pytest.raises(HistoryTooNew):
-        RacingMigrateStore(db, hrr_dim=64)
+    # Open migrate=False first so entry["ready"] is True while migrated stays False, reaching standalone _migrate().
+    pre = MemoryStore(db, hrr_dim=64, migrate=False)
+    try:
+        with pytest.raises(HistoryTooNew):
+            RacingMigrateStore(db, hrr_dim=64)
+    finally:
+        pre.close()
 
     check = _raw(db)
     try:
@@ -319,5 +324,146 @@ def test_race_at_init_db_entry_when_schema_current_refuses_wal_promotion(tmp_pat
     check = _raw(db)
     try:
         assert str(check.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+    finally:
+        check.close()
+
+
+def test_race_at_wal_promotion_fast_path_leaves_delete_mode(tmp_path, monkeypatch):
+    import holomem.engine.store as store_mod
+
+    db = _seed(tmp_path)
+    conn = _raw(db)
+    try:
+        conn.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        conn.close()
+
+    real_wal = store_mod.apply_wal_with_fallback
+
+    def _bump_before_wal(conn_arg, **kwargs):
+        racer = _raw(db)
+        try:
+            racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+        finally:
+            racer.close()
+        return real_wal(conn_arg, **kwargs)
+
+    monkeypatch.setattr(store_mod, "apply_wal_with_fallback", _bump_before_wal)
+
+    with pytest.raises(StoreTooNew):
+        MemoryStore(db, hrr_dim=64)
+
+    check = _raw(db)
+    try:
+        assert str(check.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+    finally:
+        check.close()
+
+
+def test_race_at_wal_promotion_with_missing_index_leaves_index_absent_and_delete_mode(tmp_path, monkeypatch):
+    import holomem.engine.store as store_mod
+
+    db = _seed(tmp_path)
+    conn = _raw(db)
+    try:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("DROP INDEX idx_facts_trust")
+    finally:
+        conn.close()
+
+    real_wal = store_mod.apply_wal_with_fallback
+
+    def _bump_before_wal(conn_arg, **kwargs):
+        racer = _raw(db)
+        try:
+            racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+        finally:
+            racer.close()
+        return real_wal(conn_arg, **kwargs)
+
+    monkeypatch.setattr(store_mod, "apply_wal_with_fallback", _bump_before_wal)
+
+    with pytest.raises(StoreTooNew):
+        MemoryStore(db, hrr_dim=64)
+
+    check = _raw(db)
+    try:
+        assert str(check.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+        assert check.execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_facts_trust'").fetchone()[0] == 0
+    finally:
+        check.close()
+
+
+def test_scrub_race_after_entry_check_refuses_before_vacuum(tmp_path, monkeypatch):
+    db = _seed(tmp_path)
+    wal = tmp_path / "memory_store.db-wal"
+    store = MemoryStore(db, hrr_dim=64)
+    try:
+        writer = _raw(db)
+        try:
+            writer.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_pending', 'm1')")
+        finally:
+            writer.close()
+
+        real_check = MemoryStore._check_versions
+        calls = 0
+        mid = {}
+
+        def _bump_after_first_check(self):
+            nonlocal calls
+            calls += 1
+            real_check(self)
+            if calls == 1:
+                racer = _raw(db)
+                try:
+                    racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+                finally:
+                    racer.close()
+                mid["db"] = db.read_bytes()
+                mid["wal"] = wal.read_bytes() if wal.exists() else b""
+
+        monkeypatch.setattr(MemoryStore, "_check_versions", _bump_after_first_check)
+
+        with pytest.raises(StoreTooNew):
+            store.scrub()
+
+        assert calls == 2
+        assert db.read_bytes() == mid["db"]
+        assert (wal.read_bytes() if wal.exists() else b"") == mid["wal"]
+    finally:
+        store.close()
+
+    ro = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        assert ro.execute("SELECT value FROM meta WHERE key = 'scrub_pending'").fetchone()[0] == "m1"
+    finally:
+        ro.close()
+
+
+def test_migrate_true_repairs_index_dropped_after_init_ready(tmp_path, monkeypatch):
+    db = _seed(tmp_path)
+    real_ready = MemoryStore._init_ready
+
+    def _drop_after_ready(self):
+        ok = real_ready(self)
+        if ok:
+            racer = _raw(db)
+            try:
+                racer.execute("DROP INDEX IF EXISTS idx_facts_trust")
+            finally:
+                racer.close()
+        return ok
+
+    monkeypatch.setattr(MemoryStore, "_init_ready", _drop_after_ready)
+
+    store = MemoryStore(db, hrr_dim=64)
+    try:
+        assert store.count_facts() == 1
+    finally:
+        store.close()
+
+    check = _raw(db)
+    try:
+        assert check.execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_facts_trust'").fetchone()[0] == 1
     finally:
         check.close()

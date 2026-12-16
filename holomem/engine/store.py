@@ -205,6 +205,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         self.default_trust, self.hrr_dim = _clamp_trust(default_trust), hrr_dim
         self._hrr_available = hrr.has_numpy()
         self.tz = tz  # local dates of the history (recorded_on, "today"); None = UTC
+        self._init_with_migrate = False
         try:  # resolve() so symlinked/relative paths to the same file share ONE connection
             self._key = str(self.db_path.resolve())
         except OSError:
@@ -226,15 +227,24 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         with self._lock:  # schema initialised once per shared connection; migrated by the first writer
             try:
                 self._check_versions()
+                ran_migrate = False
                 if not entry["ready"]:
-                    self._init_db()
+                    self._init_with_migrate = bool(migrate and not entry["migrated"])
+                    try:
+                        self._init_db()
+                    finally:
+                        self._init_with_migrate = False
                     entry["ready"] = True
+                    ran_migrate = bool(migrate and entry["migrated"])
+                    if ran_migrate:
+                        self._maybe_rebuild_entities()
+                        self.scrub()  # a forget whose file rewrite was blocked last time
                 if migrate and not entry["migrated"]:
                     self._migrate()
                     entry["migrated"] = True
                     self._maybe_rebuild_entities()
                     self.scrub()  # a forget whose file rewrite was blocked last time
-                elif migrate:
+                elif migrate and not ran_migrate:
                     self._check_vectors()
                     self._drop_orphan_vectors()  # facts an older version deleted while this process held the file
                     self.drop_orphan_confirmations()  # the same for confirmations (review 2026-10-15)
@@ -291,11 +301,12 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         return trigger is not None and "UPDATE OF" in (trigger["sql"] or "").upper()
 
     def _init_db(self) -> None:
-        """Create schema, enable WAL via the shared fallback helper (NFS/SMB/FUSE degrade gracefully), add hrr_vector
-        to pre-HRR DBs, and narrow the FTS update trigger of DBs created by older versions."""
-        if self._init_ready():
+        """Enable WAL via the shared fallback helper after rechecking versions, then create base schema, hrr_vector,
+        and narrowed facts_au trigger inside one writer transaction (including ``_migrate`` when opening to migrate)."""
+        apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)",
+                                before_promote=self._check_versions)
+        if not self._init_with_migrate and self._init_ready():
             self._check_versions()
-            apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)")
             return
         with self._tx():
             exec_ddl(self._conn, _SCHEMA)
@@ -305,7 +316,9 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             if trigger is not None and "UPDATE OF" not in (trigger["sql"] or "").upper():
                 self._conn.execute("DROP TRIGGER facts_au")
                 self._conn.execute(_FACTS_AU)
-        apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)")
+            if self._init_with_migrate:
+                self._migrate()
+                self._entry["migrated"] = True
 
     def _migrate(self) -> None:
         """Bring the store to SCHEMA_VERSION, idempotently, on every open. Additive only, so every older version
