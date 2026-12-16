@@ -4,6 +4,7 @@ import contextlib
 from collections import Counter
 import logging
 import os
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS memory_banks (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
+_INIT_OBJECTS = frozenset(re.findall(r"CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)", _SCHEMA))
 # 0.8.0 history tables (history.py) are created by a writer in _migrate(): a read-only context creates nothing.
 
 # 0.14.0 search by meaning (embeddings.py): at most one vector per current fact, made by *model* from the text whose
@@ -277,9 +279,24 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
     def _check_versions(self) -> None:
         _check_versions_conn(self._conn)
 
+    def _init_ready(self) -> bool:
+        """True when all base schema objects, ``facts.hrr_vector``, and narrowed ``facts_au`` already exist."""
+        have = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')")}
+        if not _INIT_OBJECTS <= have:
+            return False
+        if "hrr_vector" not in {row[1] for row in self._conn.execute("PRAGMA table_info(facts)").fetchall()}:
+            return False
+        trigger = self._one("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'facts_au'")
+        return trigger is not None and "UPDATE OF" in (trigger["sql"] or "").upper()
+
     def _init_db(self) -> None:
         """Create schema, enable WAL via the shared fallback helper (NFS/SMB/FUSE degrade gracefully), add hrr_vector
         to pre-HRR DBs, and narrow the FTS update trigger of DBs created by older versions."""
+        if self._init_ready():
+            self._check_versions()
+            apply_wal_with_fallback(self._conn, db_label="memory_store.db (holographic)")
+            return
         with self._tx():
             exec_ddl(self._conn, _SCHEMA)
             if "hrr_vector" not in {row[1] for row in self._conn.execute("PRAGMA table_info(facts)").fetchall()}:

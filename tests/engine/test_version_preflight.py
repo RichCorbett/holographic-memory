@@ -276,3 +276,48 @@ def test_bridge_probe_refuses_schema_version_too_new(tmp_path):
     found = _probe(db, "p1")
     assert found is not None
     assert _too_new(found)
+
+
+def test_migrate_false_opens_initialized_store_under_write_lock(tmp_path):
+    db = _seed(tmp_path)
+    holder = _raw(db)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        store = MemoryStore(db, hrr_dim=64, migrate=False)
+        try:
+            assert store.count_facts() == 1
+        finally:
+            store.close()
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
+def test_race_at_init_db_entry_when_schema_current_refuses_wal_promotion(tmp_path, monkeypatch):
+    db = _seed(tmp_path)
+    conn = _raw(db)
+    try:
+        conn.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        conn.close()
+
+    real_init_db = MemoryStore._init_db
+
+    def _bump_then_init(self):
+        racer = _raw(db)
+        try:
+            racer.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+        finally:
+            racer.close()
+        return real_init_db(self)
+
+    monkeypatch.setattr(MemoryStore, "_init_db", _bump_then_init)
+
+    with pytest.raises(StoreTooNew):
+        MemoryStore(db, hrr_dim=64)
+
+    check = _raw(db)
+    try:
+        assert str(check.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+    finally:
+        check.close()
