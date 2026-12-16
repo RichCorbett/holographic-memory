@@ -7,6 +7,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
+from itertools import islice
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -348,26 +349,30 @@ class FactRetriever:
         """(row id, trust, Analysis) of every fact (or version) passing the filters. The rows are read on every call
         (the table is the truth; another process may have written); a row is analysed again only when its text
         changed, so the first scan after start analyses every fact and later ones only what changed."""
+        return list(self._each_text(category, min_trust, corpus))
+
+    def _each_text(self, category: str | None = None, min_trust: float | None = None,
+                   corpus: _Corpus | None = None):
+        """_texts one fact at a time: a caller that stops early analyses only the facts it went through."""
         corpus = corpus or self._current
         where = [c for c, on in (("f.trust_score >= ?", min_trust is not None), ("f.category = ?", category)) if on]
         params = [p for p, on in ((min_trust, min_trust is not None), (category, category)) if on]
         rows = self.store.read(f"SELECT f.{corpus.key} AS rid, f.content, f.tags, f.trust_score FROM {corpus.source} f"
                                + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY rid",
                                [*corpus.params, *params])
-        cache, out = corpus.cache, []
+        cache = corpus.cache
+        if corpus is self._current and not where and len(cache) > len(rows) + 1024:  # deleted facts: only an
+            present = {row["rid"] for row in rows}  # unfiltered read of the facts sees every one; trimmed before the
+            for rid in [rid for rid in cache if rid not in present]:  # first yield, as a caller may stop early
+                del cache[rid]
         for row in rows:
             text = f'{row["content"]} {row["tags"] or ""}'
             hit = cache.get(row["rid"])
             if hit is None or hit[0] != text:
                 hit = cache[row["rid"]] = (text, analyze(text))
-            out.append((row["rid"], row["trust_score"], hit[1]))
-        if corpus is self._current and not where and len(cache) > len(out) + 1024:  # deleted facts: only an
-            kept = {fact_id: cache[fact_id] for fact_id, _, _ in out}  # unfiltered read of the facts sees every one
+            yield row["rid"], row["trust_score"], hit[1]
+        if corpus is not self._current and len(cache) > 20_000:
             cache.clear()
-            cache.update(kept)
-        elif corpus is not self._current and len(cache) > 20_000:
-            cache.clear()
-        return out
 
     def _scan_terms(self, terms, corpus: _Corpus | None = None, query: str = "") -> list:
         """The terms matched word by word: Arabic and Indic always; Latin ones (Indonesian, German, Dutch, Turkish,
@@ -960,8 +965,9 @@ class FactRetriever:
             return term in named and not named[term].isdisjoint(_name_forms(analysis))
 
         def held_by_others(term) -> bool:
-            if term not in held:
-                held[term] = sum(1 for _, _, a in self._texts() if term.match(a) == 1.0 or by_name(term, a))
+            if term not in held:  # counted up to two: the facts after the second are not analysed for it
+                held[term] = sum(islice((1 for _, _, a in self._each_text() if term.match(a) == 1.0 or by_name(term, a)),
+                                        2))
             return held[term] > 1
 
         kept, left_out = [], []
