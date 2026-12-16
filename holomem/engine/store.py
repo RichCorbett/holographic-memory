@@ -633,8 +633,15 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
 
     # -- rows of the current projection (inside a transaction) ---------------------------------------------------
 
+    def _embeddings_ready(self) -> bool:
+        """Has a writer created fact_embeddings? Independent of entry['migrated'] (a nowait open may defer migrate)."""
+        if not self._entry.get("embeddings"):
+            self._entry["embeddings"] = bool(self._one(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fact_embeddings'"))
+        return self._entry["embeddings"]
+
     def _delete_fact_row(self, fact_id: int, category: str | None) -> None:
-        if self._entry.get("migrated"):  # the vector goes with the fact (forget, end, remove)
+        if self._embeddings_ready():  # the vector goes with the fact (forget, end, remove)
             self._write("DELETE FROM fact_embeddings WHERE fact_id = ?", (fact_id,))
         self._write("DELETE FROM fact_entities WHERE fact_id = ?", (fact_id,))
         self._write("DELETE FROM facts WHERE fact_id = ?", (fact_id,))
@@ -740,12 +747,13 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         with self._lock:
             if not self._migrate_allowed:
                 return 0
-            if not self._one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fact_embeddings'"):
-                return 0
-            if not self._one("SELECT 1 FROM fact_embeddings LIMIT 1"):
-                return 0
-            with self._nowait() if nowait else contextlib.nullcontext(), self._tx():
-                return max(self._write("DELETE FROM fact_embeddings").rowcount, 0)
+            with self._nowait() if nowait else contextlib.nullcontext():
+                if not self._one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fact_embeddings'"):
+                    return 0
+                if not self._one("SELECT 1 FROM fact_embeddings LIMIT 1"):
+                    return 0
+                with self._tx():
+                    return max(self._write("DELETE FROM fact_embeddings").rowcount, 0)
 
     def list_facts(self, category: str | None = None, min_trust: float = 0.0, limit: int = 50) -> list[dict]:
         """Browse facts ordered by trust_score descending, optionally filtered by category / min trust."""

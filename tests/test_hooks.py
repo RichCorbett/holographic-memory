@@ -733,6 +733,78 @@ def test_drop_vectors_after_deferred_nowait_migration_still_deletes_vectors(home
             nw.close()
 
 
+def test_forget_on_deferred_nowait_handle_deletes_fact_embedding(home):
+    """ACE fd-5: a nowait handle whose migration was deferred must still delete fact_embeddings rows on forget/end."""
+    from holomem.engine.store import MemoryStore
+
+    (fid,) = _seed_billing(home, config_text="")
+    db = home / "memory_store.db"
+    setup = MemoryStore(db)
+    try:
+        fid2, _ = setup.add_fact_status("The staging database runs PostgreSQL 16.")
+    finally:
+        setup.close()
+
+    conn = sqlite3.connect(db, isolation_level=None)
+    try:
+        for fact_id in (fid, fid2):
+            conn.execute(
+                "INSERT INTO fact_embeddings (fact_id, model, text_hash, vector) VALUES (?, 'm', 'h', X'0102')",
+                (fact_id,),
+            )
+    finally:
+        conn.close()
+
+    nw = None
+    try:
+        with hold_lock(db, mode="IMMEDIATE"):
+            nw = MemoryStore(db, nowait=True)
+            assert not nw._entry["migrated"]
+        nw.forget_fact(fid)
+        assert nw._one("SELECT COUNT(*) FROM fact_embeddings WHERE fact_id = ?", (fid,))[0] == 0
+        nw.end_fact(fid2)
+        assert nw._one("SELECT COUNT(*) FROM fact_embeddings WHERE fact_id = ?", (fid2,))[0] == 0
+    finally:
+        if nw is not None:
+            nw.close()
+
+
+def test_ordinary_handle_drop_vectors_nowait_fails_fast_under_delete_exclusive_lock(home):
+    """ACE fd-7: drop_vectors(nowait=True) on an ordinary handle must not wait 10s on preliminary SELECTs."""
+    from holomem.engine.store import MemoryStore
+
+    (fid,) = _seed_billing(home, config_text="")
+    db = home / "memory_store.db"
+    conn = sqlite3.connect(db, isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO fact_embeddings (fact_id, model, text_hash, vector) VALUES (?, 'm', 'h', X'0102')",
+            (fid,),
+        )
+        conn.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        conn.close()
+
+    store = MemoryStore(db)
+    try:
+        # Force DELETE mode after open (MemoryStore promotes to WAL when supported).
+        store._conn.execute("PRAGMA journal_mode = DELETE")
+        before_timeout = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert before_timeout >= 5000
+
+        with hold_lock(db, mode="EXCLUSIVE"):
+            t0 = time.monotonic()
+            with pytest.raises(sqlite3.OperationalError):
+                store.drop_vectors(nowait=True)
+            elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, elapsed  # <0.02s idle -> >50x margin (vs 10s ordinary timeout)
+        assert store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == before_timeout
+        assert store.drop_vectors(nowait=True) == 1
+        assert store._one("SELECT COUNT(*) FROM fact_embeddings")[0] == 0
+    finally:
+        store.close()
+
+
 def test_locked_state_db_before_open_still_delivers_recall(home):
     """A readable fact store still delivers recall within budget even when state.db holds BEGIN EXCLUSIVE before open."""
     from holomem.state import State

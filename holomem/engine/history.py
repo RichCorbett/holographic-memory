@@ -806,7 +806,7 @@ class HistoryMixin:
             self._prune_aka_aliases(legacy_keys=said)
             self._drop_orphan_entities()
         versions = self._write(f"DELETE FROM fact_versions WHERE fact_id IN ({marks})", ids).rowcount
-        if self._entry.get("migrated"):  # the row may be gone already (another writer): its vector goes regardless
+        if self._embeddings_ready():  # the row may be gone already (another writer): its vector goes regardless
             self._write(f"DELETE FROM fact_embeddings WHERE fact_id IN ({marks})", ids)
         # Also during the migration (the cascade of _reconcile_merges runs there, after the orphan sweep): who
         # confirmed a forgotten fact goes with it (review 2 of #36)
@@ -938,7 +938,7 @@ class HistoryMixin:
                 retrieval += int(row["retrieval_count"] or 0)
                 helpful += int(row["helpful_count"] or 0)
                 # The row leaves the current projection (as _delete_fact_row does, the orphan sweep apart)
-                if self._entry.get("migrated"):
+                if self._embeddings_ready():
                     self._write("DELETE FROM fact_embeddings WHERE fact_id = ?", (fact_id,))
                 self._write("DELETE FROM fact_entities WHERE fact_id = ?", (fact_id,))
                 self._write("DELETE FROM facts WHERE fact_id = ?", (fact_id,))
