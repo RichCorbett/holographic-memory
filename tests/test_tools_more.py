@@ -220,3 +220,12 @@ def test_dates_take_today_and_yesterday_as_the_tools_promise(mcp):
     assert not is_error and [r["fact_id"] for r in found["results"]] == [added["fact_id"]]
     refused, is_error = mcp.call("memory_add", content="Robert likes green tea", valid_from="tomorrow", origin="said")
     assert is_error and "YYYY-MM-DD" in refused["error"]
+
+
+@pytest.mark.parametrize("bad_origin", ["guessed", ""])
+def test_memory_add_refuses_unknown_origin(mcp, bad_origin):
+    """memory_add validates origin against said, confirmed, inferred just as memory_change and memory_correct do."""
+    answer, is_error = mcp.call("memory_add", content="CI pipelines run on GitHub Actions.", origin=bad_origin)
+    assert is_error and "origin" in answer.get("error", "").lower(), answer
+    found, _ = mcp.call("memory_search", query="GitHub Actions")
+    assert found["count"] == 0
