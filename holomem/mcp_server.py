@@ -202,14 +202,15 @@ class Server:
             ctx = Context(client=self.ctx.client, session_id=str(args.get("session_id") or ""),
                           cwd=str(args.get("cwd") or self.ctx.cwd), plugin=self.ctx.plugin)
             with self.lock:
-                text = recall(self.memory, self.state, ctx, prompt, budget)
-                # after recall: a sentence stored now is not handed back in the same turn
-                if self.cfg.auto_extract and budget.left() >= EXTRACT_MIN_LEFT:
-                    from .extract import extract
+                def extract_now() -> None:  # as the hook's: after the facts are chosen, before they are checked
+                    if self.cfg.auto_extract and budget.left() >= EXTRACT_MIN_LEFT:
+                        from .extract import extract
 
-                    budget.step("extract")
-                    if extract(self.memory, ctx, prompt):
-                        self._wake.set()  # the new facts want their vectors
+                        budget.step("extract")
+                        if extract(self.memory, ctx, prompt):
+                            self._wake.set()  # the new facts want their vectors
+
+                text = recall(self.memory, self.state, ctx, prompt, budget, after_search=extract_now)
             return answer("user-prompt", text)
         except Exception as exc:  # noqa: BLE001 - logged by kind; the prompt goes on without memory
             logger.warning("holomem: memory_recall failed (%s)", type(exc).__name__)

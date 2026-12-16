@@ -144,6 +144,35 @@ class State:
                 raise
             return False
 
+    def unnote(self, session: str, revisions, turn: int) -> bool:
+        """Take back what remember wrote at *turn*: those revisions' rows, no others. Never waits for state.db: False
+        when another process held it (nothing taken back)."""
+        rows = [(session, fact_id, rev, turn) for fact_id, rev in revisions]
+        if not rows:
+            return True
+        try:
+            with _waiting(self._conn, 0), self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.executemany("DELETE FROM recalled WHERE session = ? AND fact_id = ? AND rev = ? "
+                                       "AND turn = ?", rows)
+            return True
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc):
+                raise
+            return False
+
+    def unlink_attempt(self, attempt_id: str) -> bool:
+        """Remove the link note_attempt wrote, so that no tool can reach the receipt. Never waits for state.db."""
+        try:
+            with _waiting(self._conn, 0), self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("DELETE FROM attempts WHERE attempt_id = ?", (attempt_id,))
+            return True
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc):
+                raise
+            return False
+
     def backoff(self, name: str) -> dict | None:
         """{until, pause, error} while *name* is paused, else None."""
         row = self._conn.execute("SELECT until, pause, error FROM backoff WHERE name = ? AND until > ?",

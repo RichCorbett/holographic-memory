@@ -23,8 +23,13 @@ Requirements (rescoring, with holomem's state across processes):
   "unavailable" and nothing is sent;
 - holomem status and memory_stats say whether rescoring is on and the endpoint's state, never its address;
 - the filter of one ordinary shared word holds in every layout: such a fact is never sent and never recalled;
-- a fact changed by another process during the call never shows its old text under a receipt (the attempt is not
-  recorded); a candidate changed that was not shown leaves the receipt with the change counted;
+- a fact another process forgot, ended, distrusted below the floor or changed during the call is not delivered, by
+  the hook or by memory_search (a changed one is dropped, not shown with its new text: that text was not ranked,
+  screened or checked for repeats); a candidate changed that was not shown leaves the receipt with the change counted;
+- the same holds for a fact another process ends while the hook waits on a writer after choosing (auto-extraction, the
+  repeat-window write, the receipt), by the hook and by memory_recall: what is printed was current at a read taken
+  after the last step that can wait, and a fact dropped there is not counted as recalled; a fact that stays shows the
+  trust, category and tags it has now, in the order the endpoint gave;
 - a state.db held by another process while the call fails: the hook still answers, the pause is simply not written.
 """
 from __future__ import annotations
@@ -39,6 +44,7 @@ import sys
 import textwrap
 import threading
 import time
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,7 +52,14 @@ import pytest
 
 from _launch import LAUNCH as _LAUNCH
 from _launch import child_env
+from holomem import config as holo_config
+from holomem import extract as holo_extract
+from holomem import hooks, journal
+from holomem.engine.store import MemoryStore
+from holomem.memory import Context, open_memory
 from holomem.recall import HEADER
+from holomem.state import State
+from holomem.tools import Tools
 from test_hooks import context, hook, prompt, seed
 from test_mcp_server import Client
 from test_meaning import CITY, FILLER, KEY, LONE_WORD, Endpoint
@@ -722,15 +735,20 @@ def _change(home: Path, fact_id: int, text: str) -> None:
     assert proc.returncode == 0, proc.stderr[-1500:]
 
 
-def test_a_fact_changed_during_the_call_never_shows_its_old_text_under_a_receipt(tmp_path, ranker):
+def test_a_fact_changed_during_the_call_is_not_shown_and_the_receipt_names_what_was(tmp_path, ranker):
     home = tmp_path / "on"
     ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
-    shown = ids[-4]  # DEPLOYS[0]
+    top = ids[-4]  # DEPLOYS[0]
     ranker.prefer = {DEPLOYS[0]: 9.0}
-    ranker.on_request = lambda body: _change(home, shown, "The billing service deploys to production with podman")
+    ranker.on_request = lambda body: _change(home, top, "The billing service deploys to production with podman")
     block = recall_in(home)
-    assert block and not ATTEMPT.search(block)  # the receipt would pair the old text with the new version: none
-    assert len(lines(block)) == 4
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])  # neither the old text nor the unranked new one
+    attempt = ATTEMPT.search(block)  # the old text is not shown, so no receipt pairs it with the new version
+    assert attempt
+    with closing(Client(home).start()) as client:
+        receipt, error = client.call("memory_experience", action="explain", attempt_id=attempt.group(1))
+    assert not error, receipt
+    assert sorted(e["fact_id"] for e in receipt["emitted"]) == sorted(ids[-3:]), receipt  # DEPLOYS[1:4] only
 
 
 def test_a_candidate_changed_that_was_not_shown_leaves_the_receipt(tmp_path, ranker):
@@ -749,6 +767,405 @@ def test_a_candidate_changed_that_was_not_shown_leaves_the_receipt(tmp_path, ran
     finally:
         client.close()
     assert any(stage.get("changed") == 1 for stage in shown["stages"]), shown["stages"]
+
+
+# -- 17. a fact gone or changed during the call is never delivered ----------------------------------------------------
+
+REWORDED = "The billing service deploys to production with podman"
+
+
+def _forget(store: MemoryStore, fact_id: int) -> None:
+    assert store.forget_fact(fact_id)["forgotten"]
+
+
+def _end(store: MemoryStore, fact_id: int) -> None:
+    assert store.end_fact(fact_id)["status"] == "ended"
+
+
+def _distrust(store: MemoryStore, fact_id: int) -> None:
+    for _ in range(3):  # 0.5 -> 0.2, below the 0.3 floor
+        store.record_feedback(fact_id, helpful=False)
+
+
+def _reword(store: MemoryStore, fact_id: int) -> None:
+    assert store.change_fact(fact_id, REWORDED)["status"] == "changed"
+
+
+OTHER_PROCESS = [pytest.param(_forget, id="forgotten"), pytest.param(_end, id="ended"),
+                 pytest.param(_distrust, id="distrusted"), pytest.param(_reword, id="reworded")]
+
+
+@pytest.mark.parametrize("act", OTHER_PROCESS)
+def test_the_hook_delivers_no_fact_another_process_removed_or_changed_while_it_ranked(tmp_path, ranker, act):
+    """Another process (its own store handle) acts on the top fact while the endpoint is answering. The block must
+    carry nothing the store no longer holds: not the old text, and not a new text recall never ranked or screened."""
+    home, done = tmp_path / "home", []
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+
+    def other_process(body):
+        assert DEPLOYS[0] in body["documents"]
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            act(store, ids[-4])  # DEPLOYS[0]
+        done.append(1)
+
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, other_process
+    block = recall_in(home)
+    assert done == [1] and len(ranker.requests) == 1
+    assert DEPLOYS[0] not in block and REWORDED not in block
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
+
+
+@pytest.mark.parametrize("act", OTHER_PROCESS)
+def test_search_returns_no_fact_another_process_removed_or_changed_while_it_ranked(tmp_path, ranker, act):
+    home, done = tmp_path / "home", []
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+
+    def other_process(body):
+        assert DEPLOYS[0] in body["documents"]
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            act(store, ids[-4])
+        done.append(1)
+
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, other_process
+    with closing(Client(home).start()) as client:
+        found, is_error = client.call("memory_search", query=ASK)
+    assert done == [1] and not is_error, found
+    contents = [r["content"] for r in found["results"]]
+    assert DEPLOYS[0] not in contents and REWORDED not in contents
+    assert sorted(contents) == sorted(DEPLOYS[1:4]) and found["count"] == 3
+
+
+# -- 18. a fact gone while the hook waits on another writer ------------------------------------------------------------
+
+_HOLD = textwrap.dedent("""
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    from holomem.engine.store import MemoryStore
+    store = MemoryStore(sys.argv[2])
+    with store._tx():  # another process: the end is written but not committed until told
+        store.end_fact(int(sys.argv[3]))
+        print("held", flush=True)
+        sys.stdin.readline()
+    print("committed", flush=True)
+    store.close()
+""")
+
+
+class Writer:
+    """A second process that ends a fact in a transaction it keeps open (the store's write lock held) from start()
+    until release()."""
+
+    def __init__(self, home: Path, fact_id: int):
+        self.home, self.fact_id, self.proc = home, fact_id, None
+
+    def start(self) -> None:
+        self.proc = subprocess.Popen([sys.executable, "-I", "-c", _HOLD, str(ROOT), str(self.home / "memory_store.db"),
+                                      str(self.fact_id)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert self.proc.stdout.readline().strip() == b"held"
+
+    def release(self, wait: bool = False) -> None:
+        """Commit the end. *wait*: and return only once it is committed."""
+        self.proc.stdin.write(b"\n")
+        self.proc.stdin.flush()
+        if wait:
+            assert self.proc.stdout.readline().strip() == b"committed"
+
+    def close(self) -> None:
+        if self.proc is not None:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=30)
+            self.proc.stdout.close()
+
+
+@contextmanager
+def competing_end(ranker: Reranker, home: Path, fact_id: int):
+    """While the endpoint answers, another process starts ending *fact_id* and keeps the transaction open."""
+    writer = Writer(home, fact_id)
+    ranker.on_request = lambda body: writer.start()
+    try:
+        yield writer
+    finally:
+        writer.close()
+
+
+def _at(monkeypatch, module, name: str, action) -> None:
+    """Run *action* just before the real module.name runs, with its arguments passed on: a place to commit at."""
+    real = getattr(module, name)
+
+    def wrapped(*args, **kwargs):
+        action()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, wrapped)
+
+
+def _hook_in_process(home: Path, monkeypatch, text: str = ASK + " I prefer tabs over spaces in Python code.") -> str:
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    out = hooks.run("user-prompt", "claude-code", {"session_id": "s1", "cwd": "", "prompt": text}, holo_config.load())
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def test_the_hook_does_not_print_a_fact_ended_while_its_extraction_waited(tmp_path, ranker, monkeypatch):
+    """auto_extract writes after recall chose its facts, and waits behind a writer that holds the store. The fact
+    that writer ends must not be printed when it commits meanwhile, nor counted as seen; the sentence the hook
+    stores is not handed back in the same answer."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0, auto_extract=True))
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+    with competing_end(ranker, home, ids[-4]) as writer:
+        _at(monkeypatch, holo_extract, "extract", writer.release)  # the commit comes as extraction starts
+        block = _hook_in_process(home, monkeypatch)
+    assert rows(home / "memory_store.db", "SELECT count(*) FROM facts WHERE content LIKE 'I prefer tabs%'") == [(1,)]
+    assert DEPLOYS[0] not in block
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])  # and not the sentence stored by this very prompt
+    assert not rows(home / "state.db", "SELECT 1 FROM recalled WHERE fact_id = ?", (ids[-4],))
+
+
+def test_the_hook_does_not_print_a_fact_ended_while_its_receipt_waited(tmp_path, ranker, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+    with competing_end(ranker, home, ids[-4]) as writer:
+        _at(monkeypatch, journal, "record", lambda: writer.release(wait=True))  # committed as the receipt starts
+        block = _hook_in_process(home, monkeypatch, ASK)
+    assert DEPLOYS[0] not in block
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
+    assert not ATTEMPT.search(block)  # the receipt of a fact that changed under it is declined (engine/experience.py)
+
+
+def test_a_search_does_not_return_a_fact_ended_while_its_receipt_waited(tmp_path, ranker, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    cfg, ctx = holo_config.load(), Context(client="claude-code", session_id="s1")
+    memory = open_memory(cfg, ctx)
+    with closing(State(cfg.state_path)) as state, competing_end(ranker, home, ids[-4]) as writer:
+        try:
+            _at(monkeypatch, journal, "record", lambda: writer.release(wait=True))
+            found, error = Tools(memory, ctx, state).call("memory_search", {"query": ASK})
+        finally:
+            memory.close()
+    assert not error, found
+    contents = [r["content"] for r in found["results"]]
+    assert sorted(contents) == sorted(DEPLOYS[1:4]) and found["count"] == 3
+
+
+def test_the_warm_server_does_not_return_a_fact_ended_while_its_extraction_waited(tmp_path, ranker):
+    """memory_recall (a hook of type mcp_tool) extracts in the server after choosing, as the hook does. The writer
+    commits half a second after the endpoint answered: the extraction is then waiting behind it."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0, auto_extract=True))
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+    with competing_end(ranker, home, ids[-4]) as writer:
+        ranker.on_request = lambda body: (writer.start(), threading.Timer(0.5, writer.release).start())
+        with closing(Client(home).start()) as client:
+            reply = client.request("tools/call", {"name": "memory_recall", "arguments": {
+                "prompt": ASK + " I prefer tabs over spaces in Python code.", "session_id": "s1", "cwd": ""}})
+    text = json.loads(reply["result"]["content"][0]["text"])["hookSpecificOutput"]["additionalContext"]
+    assert rows(home / "memory_store.db", "SELECT count(*) FROM facts WHERE content LIKE 'I prefer tabs%'") == [(1,)]
+    assert DEPLOYS[0] not in text and sorted(lines(text)) == sorted(DEPLOYS[1:4])
+
+
+def test_a_late_edit_that_the_receipt_sees_gets_no_receipt_and_no_old_text(tmp_path, ranker, monkeypatch):
+    """The engine declines a receipt when a fact it would name changed (experience.py): kept as its own check. The
+    edit lands after recall's first look, as the receipt starts."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+    _at(monkeypatch, journal, "record", lambda: _change(home, ids[-4], REWORDED))
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert block and not ATTEMPT.search(block)
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
+    assert rows(home / "state.db", "SELECT count(*) FROM attempts") == [(0,)]  # the engine declined it: nothing linked
+
+
+def test_the_hook_does_not_print_a_fact_ended_while_the_repeat_window_was_written(tmp_path, ranker, monkeypatch):
+    """state.db held by another hook makes the write of the repeat window wait (up to 0.5 s); a fact ended in that
+    time is cut from the block, with the receipt line that named it."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
+    ranker.prefer = {DEPLOYS[0]: 9.0}
+
+    def end_it():
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            _end(store, ids[-4])
+
+    _at(monkeypatch, State, "remember", end_it)
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert DEPLOYS[0] not in block and not ATTEMPT.search(block)
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
+
+
+# -- 19. what is shown of a fact that stays ---------------------------------------------------------------------------
+
+def _tune(home: Path, fact_id: int) -> None:
+    with closing(MemoryStore(home / "memory_store.db")) as store:
+        store.update_fact(fact_id, trust_delta=0.2, tags="deploy, staging", category="project")
+
+
+def test_the_hook_shows_the_trust_a_fact_has_now(tmp_path, ranker):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, lambda body: _tune(home, ids[-4])
+    block = recall_in(home)
+    assert f"- #{ids[-4]} [0.7] {DEPLOYS[0]}" in block, block
+    assert f"- #{ids[-3]} [0.5] " in block  # an untouched one as it was
+
+
+def test_search_shows_the_trust_category_and_tags_a_fact_has_now(tmp_path, ranker):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, lambda body: _tune(home, ids[-4])
+    with closing(Client(home).start()) as client:
+        found, error = client.call("memory_search", query=ASK)
+    assert not error, found
+    top = found["results"][0]  # the endpoint's order stands: a snapshot of the ranking
+    assert top["fact_id"] == ids[-4] and top["content"] == DEPLOYS[0]
+    assert (round(top["trust_score"], 2), top["category"], top["tags"]) == (0.7, "project", "deploy, staging")
+    assert len(found["results"]) == 4
+
+
+# -- 20. a fact dropped at the last read was never shown --------------------------------------------------------------
+
+def _after(monkeypatch, module, name: str, action) -> None:
+    """Run *action* just after the real module.name has returned: a place to commit at, with its work done."""
+    real = getattr(module, name)
+
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        action()
+        return result
+
+    monkeypatch.setattr(module, name, wrapped)
+
+
+def _trust(home: Path, fact_id: int, delta: float) -> None:
+    with closing(MemoryStore(home / "memory_store.db")) as store:
+        store.update_fact(fact_id, trust_delta=delta)
+
+
+def _booked(home: Path, fact_id: int) -> dict:
+    """What recall's bookkeeping holds about *fact_id*: repeat-window rows, retrieval count, receipts and links."""
+    return {"recalled": rows(home / "state.db", "SELECT fact_id FROM recalled WHERE fact_id = ?", (fact_id,)),
+            "count": rows(home / "memory_store.db", "SELECT retrieval_count FROM facts WHERE fact_id = ?",
+                          (fact_id,))[0][0],
+            "receipts": rows(home / "memory_store.db", "SELECT count(*) FROM memory_attempt_refs WHERE fact_id = ?",
+                             (fact_id,))[0][0]}
+
+
+def test_a_fact_dropped_at_the_last_read_is_not_marked_seen_nor_counted_nor_named(tmp_path, monkeypatch):
+    """Another process cuts the top fact's trust below the floor after the receipt is written, before the last read.
+    The fact was never shown: it is not in the repeat window, its retrieval count is not raised, no receipt names
+    it, and once its trust is back the same session gets it."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    top = ids[-4]  # DEPLOYS[0]
+    dips = [-0.45]  # 0.5 -> 0.05, once
+    _after(monkeypatch, journal, "record", lambda: dips and _trust(home, top, dips.pop()))
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert DEPLOYS[0] not in block and sorted(lines(block)) == sorted(DEPLOYS[1:4])
+    assert not ATTEMPT.search(block)  # a receipt for the survivors alone would be a write after the last read
+    assert _booked(home, top) == {"recalled": [], "count": 0, "receipts": 0}
+    assert _booked(home, ids[-3])["count"] == 1 and rows(home / "state.db", "SELECT count(*) FROM recalled") == [(3,)]
+    assert rows(home / "memory_store.db", "SELECT count(*) FROM memory_attempts") == [(0,)]  # declined for the turn
+    assert rows(home / "state.db", "SELECT count(*) FROM attempts") == [(0,)]  # and unreachable: no link
+    _trust(home, top, 0.45)
+    assert lines(_hook_in_process(home, monkeypatch, ASK)) == [DEPLOYS[0]]  # the same session; the others were shown
+
+
+def test_a_fact_ended_at_the_last_read_is_not_marked_seen_nor_counted(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None))
+    top = ids[-4]
+
+    def end_it():
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            _end(store, top)
+
+    _after(monkeypatch, State, "remember", end_it)
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert DEPLOYS[0] not in block and sorted(lines(block)) == sorted(DEPLOYS[1:4])
+    assert rows(home / "state.db", "SELECT fact_id FROM recalled WHERE fact_id = ?", (top,)) == []
+    assert rows(home / "state.db", "SELECT count(*) FROM recalled") == [(3,)]  # the three that were shown
+
+
+def test_a_fact_dropped_at_the_last_read_leaves_the_others_as_they_were(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    _after(monkeypatch, journal, "record", lambda: _trust(home, ids[-4], -0.45))
+    _hook_in_process(home, monkeypatch, ASK)
+    session = rows(home / "state.db", "SELECT DISTINCT session, turn FROM recalled")
+    assert len(session) == 1 and session[0][1] == 1  # the three that were shown, at the turn that showed them
+    assert sorted(r[0] for r in rows(home / "state.db", "SELECT fact_id FROM recalled")) == sorted(ids[-3:])
+
+
+def test_a_busy_state_db_leaves_the_cleanup_undone_without_waiting_for_it(tmp_path, monkeypatch, caplog):
+    """The undo is optional and must not block the answer: state.db held by another process, the hook answers at
+    once with the fact left out, and the warning says what stayed."""
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    holder = sqlite3.connect(home / "state.db", isolation_level=None, check_same_thread=False)
+
+    def drop_and_hold():
+        _trust(home, ids[-4], -0.45)
+        holder.execute("BEGIN IMMEDIATE")
+
+    _after(monkeypatch, journal, "record", drop_and_hold)
+    try:
+        started = time.monotonic()
+        with caplog.at_level("WARNING", logger="holomem"):
+            block = _hook_in_process(home, monkeypatch, ASK)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert DEPLOYS[0] not in block and sorted(lines(block)) == sorted(DEPLOYS[1:4])
+    assert elapsed < 3.0, elapsed  # a wait for state.db is 5 s
+    assert any("not undone" in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+
+def test_the_block_line_shows_the_trust_of_the_last_read(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None))
+    _after(monkeypatch, State, "remember", lambda: _tune(home, ids[-4]))  # after the first check, before the last
+    block = _hook_in_process(home, monkeypatch, ASK)
+    assert f"- #{ids[-4]} [0.7] {DEPLOYS[0]}" in block, block
+    assert f"- #{ids[-3]} [0.5] " in block
+
+
+def _search_in(home: Path, monkeypatch, query: str = ASK) -> dict:
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    cfg, ctx = holo_config.load(), Context(client="claude-code", session_id="s1")
+    memory = open_memory(cfg, ctx)
+    try:
+        with closing(State(cfg.state_path)) as state:
+            found, error = Tools(memory, ctx, state).call("memory_search", {"query": query})
+    finally:
+        memory.close()
+    assert not error, found
+    return found
+
+
+def test_search_shows_the_trust_category_and_tags_of_the_last_read(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    _after(monkeypatch, journal, "record", lambda: _tune(home, ids[-4]))  # after the receipt, before the last read
+    found = _search_in(home, monkeypatch)
+    top = next(r for r in found["results"] if r["fact_id"] == ids[-4])
+    assert (round(top["trust_score"], 2), top["category"], top["tags"]) == (0.7, "project", "deploy, staging")
+    assert "memory_attempt" in found  # nothing was cut: the receipt stands
+
+
+def test_search_declines_the_receipt_that_names_a_fact_the_last_read_cut(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ids = deploy_store(home, settings(None) + "experience = true\n")
+    _after(monkeypatch, journal, "record", lambda: _trust(home, ids[-4], -0.45))
+    found = _search_in(home, monkeypatch)
+    assert ids[-4] not in [r["fact_id"] for r in found["results"]] and found["count"] == 3
+    assert "memory_attempt" not in found
+    assert rows(home / "memory_store.db", "SELECT count(*) FROM memory_attempts") == [(0,)]
+    assert rows(home / "state.db", "SELECT count(*) FROM attempts") == [(0,)]
 
 
 # -- dirty: state.db held while the call fails ------------------------------------------------------------------------

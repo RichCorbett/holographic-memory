@@ -7,7 +7,7 @@ import sqlite3
 import time
 import uuid
 
-from .history import source_of
+from .history import error_kind, source_of
 
 TTL = 30 * 86400
 MAX_ATTEMPTS = 1000
@@ -170,6 +170,22 @@ class ExperienceMixin:
                                    transaction_ms, total_ms, tries, status)
         self._scrub_after_receipt()
         return result
+
+    def drop_attempt(self, attempt_id):
+        """Take back a receipt recorded for an emission that was cut before it was made (its outcomes and references go
+        with it: the delete trigger). Never waits for another process's write lock (busy timeout 0 for this write
+        only); False when the database was busy and the receipt stays."""
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 0")
+            try:
+                with self._tx():
+                    self._conn.execute("DELETE FROM memory_attempts WHERE attempt_id = ?", (attempt_id,))
+                return True
+            except sqlite3.OperationalError as exc:
+                logger.debug("holographic: receipt not taken back (%s)", error_kind(exc))
+                return False
+            finally:
+                self._conn.execute("PRAGMA busy_timeout = 10000")
 
     def _scrub_after_receipt(self):
         """After the receipt's transaction, not inside it: rewrite the file when retention removed an outcome (or a

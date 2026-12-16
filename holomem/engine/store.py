@@ -683,9 +683,10 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
 
     def add_retrieval_counts(self, counts: dict) -> bool:
         """Add buffered recall counts ({fact_id: n}) in one transaction without waiting on another process's write
-        lock (busy timeout 0 for this write only). False when the database was busy: the caller keeps the counts."""
+        lock (busy timeout 0 for this write only). False when the database was busy: the caller keeps the counts.
+        A negative n takes a count back (recall, when a fact it counted was cut before it was shown), never below 0."""
         rows = [(int(n), int(i)) for i, n in counts.items()
-                if isinstance(i, int) and not isinstance(i, bool) and isinstance(n, int) and n > 0]
+                if isinstance(i, int) and not isinstance(i, bool) and isinstance(n, int) and n != 0]
         if not rows:
             return True
         with self._lock:
@@ -693,7 +694,7 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
             try:
                 before = self._conn.total_changes
                 with self._tx():
-                    self._conn.executemany("UPDATE facts SET retrieval_count = retrieval_count + ? WHERE fact_id = ?", rows)
+                    self._conn.executemany("UPDATE facts SET retrieval_count = MAX(0, retrieval_count + ?) WHERE fact_id = ?", rows)
                 self._entry["counted"] = self._entry.get("counted", 0) + self._conn.total_changes - before
                 return True
             except sqlite3.OperationalError as exc:
