@@ -749,6 +749,7 @@ class Tools:
                                                         z_min=embeddings.SEARCH_Z_FLOOR, min_score=min_score):
                     fact["match"] = "meaning"
                     results.append(fact)
+        results = self.retriever.still_current(results, category, floor)  # the rerank took time: only what holds now
         results = self._with_origins(results)
         answer: dict = {"results": results, "count": len(results)}
         attempt = journal.record(self.memory, self.state, self.ctx, "search", results, trace)  # also when empty

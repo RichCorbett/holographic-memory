@@ -388,6 +388,20 @@ class FactRetriever:
         params = [*corpus.params, *ids, *([min_trust] if min_trust is not None else []), *([category] if category else [])]
         return [_fact_row(r) for r in self.store.read(sql, params)]
 
+    def still_current(self, facts: list[dict], category: str | None = None, min_trust: float | None = None) -> list[dict]:
+        """The *facts* that are still current facts and say what they said when they were read, the filters applied
+        again, in their order: one read, for after the last slow step (the rerank call) and before anything is
+        delivered. A fact forgotten, ended, merged away, below the floor or reworded meanwhile is dropped: the text
+        now there was neither ranked nor screened, so it is not put in the old one's place."""
+        if not facts:
+            return []
+        ids = [f["fact_id"] for f in facts]
+        sql = f"SELECT fact_id, content FROM facts WHERE fact_id IN ({','.join('?' * len(ids))})" \
+            + (" AND trust_score >= ?" if min_trust is not None else "") + (" AND category = ?" if category else "")
+        params = [*ids, *([min_trust] if min_trust is not None else []), *([category] if category else [])]
+        now = {r[0]: r[1] for r in self.store.read(sql, params)}
+        return [f for f in facts if now.get(f["fact_id"]) == f.get("content")]
+
     def _scan_candidates(self, terms, category: str | None, min_trust: float, limit: int,
                          corpus: _Corpus | None = None, exact: bool = False, query: str = "") -> list[dict]:
         """Facts containing the query's scan terms (Arabic, Indic, Indonesian: words whose other forms the FTS5

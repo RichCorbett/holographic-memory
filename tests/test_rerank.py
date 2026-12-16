@@ -23,8 +23,9 @@ Requirements (rescoring, with holomem's state across processes):
   "unavailable" and nothing is sent;
 - holomem status and memory_stats say whether rescoring is on and the endpoint's state, never its address;
 - the filter of one ordinary shared word holds in every layout: such a fact is never sent and never recalled;
-- a fact changed by another process during the call never shows its old text under a receipt (the attempt is not
-  recorded); a candidate changed that was not shown leaves the receipt with the change counted;
+- a fact another process forgot, ended, distrusted below the floor or changed during the call is not delivered, by
+  the hook or by memory_search (a changed one is dropped, not shown with its new text: that text was not ranked,
+  screened or checked for repeats); a candidate changed that was not shown leaves the receipt with the change counted;
 - a state.db held by another process while the call fails: the hook still answers, the pause is simply not written.
 """
 from __future__ import annotations
@@ -39,6 +40,7 @@ import sys
 import textwrap
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,6 +48,7 @@ import pytest
 
 from _launch import LAUNCH as _LAUNCH
 from _launch import child_env
+from holomem.engine.store import MemoryStore
 from holomem.recall import HEADER
 from test_hooks import context, hook, prompt, seed
 from test_mcp_server import Client
@@ -721,15 +724,20 @@ def _change(home: Path, fact_id: int, text: str) -> None:
     assert proc.returncode == 0, proc.stderr[-1500:]
 
 
-def test_a_fact_changed_during_the_call_never_shows_its_old_text_under_a_receipt(tmp_path, ranker):
+def test_a_fact_changed_during_the_call_is_not_shown_and_the_receipt_names_what_was(tmp_path, ranker):
     home = tmp_path / "on"
     ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0) + "experience = true\n")
-    shown = ids[-4]  # DEPLOYS[0]
+    top = ids[-4]  # DEPLOYS[0]
     ranker.prefer = {DEPLOYS[0]: 9.0}
-    ranker.on_request = lambda body: _change(home, shown, "The billing service deploys to production with podman")
+    ranker.on_request = lambda body: _change(home, top, "The billing service deploys to production with podman")
     block = recall_in(home)
-    assert block and not ATTEMPT.search(block)  # the receipt would pair the old text with the new version: none
-    assert len(lines(block)) == 4
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])  # neither the old text nor the unranked new one
+    attempt = ATTEMPT.search(block)  # the old text is not shown, so no receipt pairs it with the new version
+    assert attempt
+    with closing(Client(home).start()) as client:
+        receipt, error = client.call("memory_experience", action="explain", attempt_id=attempt.group(1))
+    assert not error, receipt
+    assert sorted(e["fact_id"] for e in receipt["emitted"]) == sorted(ids[-3:]), receipt  # DEPLOYS[1:4] only
 
 
 def test_a_candidate_changed_that_was_not_shown_leaves_the_receipt(tmp_path, ranker):
@@ -748,6 +756,72 @@ def test_a_candidate_changed_that_was_not_shown_leaves_the_receipt(tmp_path, ran
     finally:
         client.close()
     assert any(stage.get("changed") == 1 for stage in shown["stages"]), shown["stages"]
+
+
+# -- 17. a fact gone or changed during the call is never delivered ----------------------------------------------------
+
+REWORDED = "The billing service deploys to production with podman"
+
+
+def _forget(store: MemoryStore, fact_id: int) -> None:
+    assert store.forget_fact(fact_id)["forgotten"]
+
+
+def _end(store: MemoryStore, fact_id: int) -> None:
+    assert store.end_fact(fact_id)["status"] == "ended"
+
+
+def _distrust(store: MemoryStore, fact_id: int) -> None:
+    for _ in range(3):  # 0.5 -> 0.2, below the 0.3 floor
+        store.record_feedback(fact_id, helpful=False)
+
+
+def _reword(store: MemoryStore, fact_id: int) -> None:
+    assert store.change_fact(fact_id, REWORDED)["status"] == "changed"
+
+
+OTHER_PROCESS = [pytest.param(_forget, id="forgotten"), pytest.param(_end, id="ended"),
+                 pytest.param(_distrust, id="distrusted"), pytest.param(_reword, id="reworded")]
+
+
+@pytest.mark.parametrize("act", OTHER_PROCESS)
+def test_the_hook_delivers_no_fact_another_process_removed_or_changed_while_it_ranked(tmp_path, ranker, act):
+    """Another process (its own store handle) acts on the top fact while the endpoint is answering. The block must
+    carry nothing the store no longer holds: not the old text, and not a new text recall never ranked or screened."""
+    home, done = tmp_path / "home", []
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+
+    def other_process(body):
+        assert DEPLOYS[0] in body["documents"]
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            act(store, ids[-4])  # DEPLOYS[0]
+        done.append(1)
+
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, other_process
+    block = recall_in(home)
+    assert done == [1] and len(ranker.requests) == 1
+    assert DEPLOYS[0] not in block and REWORDED not in block
+    assert sorted(lines(block)) == sorted(DEPLOYS[1:4])
+
+
+@pytest.mark.parametrize("act", OTHER_PROCESS)
+def test_search_returns_no_fact_another_process_removed_or_changed_while_it_ranked(tmp_path, ranker, act):
+    home, done = tmp_path / "home", []
+    ids = deploy_store(home, settings(ranker, rerank_window=0.0, rerank_timeout=6.0))
+
+    def other_process(body):
+        assert DEPLOYS[0] in body["documents"]
+        with closing(MemoryStore(home / "memory_store.db")) as store:
+            act(store, ids[-4])
+        done.append(1)
+
+    ranker.prefer, ranker.on_request = {DEPLOYS[0]: 9.0}, other_process
+    with closing(Client(home).start()) as client:
+        found, is_error = client.call("memory_search", query=ASK)
+    assert done == [1] and not is_error, found
+    contents = [r["content"] for r in found["results"]]
+    assert DEPLOYS[0] not in contents and REWORDED not in contents
+    assert sorted(contents) == sorted(DEPLOYS[1:4]) and found["count"] == 3
 
 
 # -- dirty: state.db held while the call fails ------------------------------------------------------------------------

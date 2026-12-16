@@ -313,6 +313,8 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
             logger.warning("holomem: rescoring skipped, %.1f s left (%s)", budget.left(), budget.trail())
         fresh, by_meaning = off_layout(search(_CANDIDATES, "lexical_candidates"))
     budget.step("block")
+    # the call may have taken seconds: what another process forgot, ended or reworded meanwhile is not delivered
+    fresh = retriever.still_current(fresh, min_trust=cfg.min_trust_threshold)
     if not fresh:
         return ""
     ids = [f["fact_id"] for f in fresh]
