@@ -808,27 +808,41 @@ def test_a_state_db_held_after_a_slow_call_still_gives_the_ranked_block(tmp_path
 
 
 def test_a_connection_that_never_comes_up_leaves_no_speed(tmp_path):
-    """The endpoint's address accepts no connection in time (a listener whose queue is full: Linux drops the
-    handshake, Windows refuses only after its retries, both well past the call's 1 s): a timeout, a pause, but no
-    speed sample — the endpoint never saw the documents, so nothing is known of how fast it scores them."""
+    """The endpoint accepts a TCP socket but never completes the TLS handshake before the 1 s timeout (reliable across
+    macOS, Linux and Windows without relying on OS-specific listen(0) accept-queue semantics): a timeout and a pause,
+    but no speed sample — the connection never finished coming up, so nothing was sent and no speed was measured."""
     home = tmp_path / "on"
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    listener.listen(0)
+    listener.listen(5)
+    listener.settimeout(0.1)
     port = listener.getsockname()[1]
-    queued = []
-    for _ in range(16):  # fill the accept queue; nothing ever accepts
-        sock = socket.socket()
-        sock.setblocking(False)
-        sock.connect_ex(("127.0.0.1", port))
-        queued.append(sock)
+    accepted: list[socket.socket] = []
+    stop = threading.Event()
+
+    def accept_silent() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            accepted.append(conn)
+
+    thread = threading.Thread(target=accept_silent, daemon=True)
+    thread.start()
     try:
-        deploy_store(home, f'rerank = true\nrerank_url = "http://127.0.0.1:{port}/v1/rerank"\nrerank_timeout = 1.0\n')
+        deploy_store(home, f'rerank = true\nrerank_url = "https://127.0.0.1:{port}/v1/rerank"\nrerank_timeout = 1.0\n')
         assert len(lines(recall_in(home))) == 4  # the off block
     finally:
-        for sock in queued:
-            sock.close()
+        stop.set()
+        thread.join(timeout=2.0)
         listener.close()
+        for conn in accepted:
+            conn.close()
+    assert not thread.is_alive()
+    assert accepted, "expected TLS client connection to be accepted before timeout"
     assert backoff(home) == [(60, "no answer (timeout)")]
     assert speeds(home) == []
 
