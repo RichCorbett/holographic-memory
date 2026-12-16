@@ -19,7 +19,6 @@ import os
 import sys
 import threading
 import time
-from pathlib import Path
 
 from . import config
 from .memory import Context, open_memory
@@ -33,18 +32,11 @@ EXTRACT_MIN_LEFT = 2.5  # seconds of the deadline auto_extract needs (it writes 
 def _log_to_file(cfg: config.Config) -> None:
     try:
         cfg.home.mkdir(parents=True, exist_ok=True)
-        target = (cfg.home / "holomem.log").resolve()
-        for existing in logger.handlers:
-            if isinstance(existing, logging.FileHandler):
-                try:
-                    if Path(existing.baseFilename).resolve() == target:
-                        logger.setLevel(logging.WARNING)
-                        return
-                except OSError:
-                    continue
-        handler = logging.FileHandler(target, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        logger.addHandler(handler)
+        target = os.path.abspath(cfg.home / "holomem.log")
+        if not any(isinstance(h, logging.FileHandler) and h.baseFilename == target for h in logger.handlers):
+            handler = logging.FileHandler(target, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logger.addHandler(handler)
         logger.setLevel(logging.WARNING)
     except OSError:
         pass

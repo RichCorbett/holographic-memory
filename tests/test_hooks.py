@@ -322,3 +322,18 @@ def test_log_to_file_does_not_duplicate_handlers(home, monkeypatch):
                 log.removeHandler(handler)
                 handler.close()
     assert len(added) == 1, len(added)
+
+
+def test_log_to_file_symlink_loop_does_not_crash_hook(home):
+    """A symlink loop at holomem.log must not crash the hook outside its try block."""
+    (fid,) = seed(home, [("The billing service deploys to the staging server with systemd", [])])
+    log_path = home / "holomem.log"
+    log_path.unlink(missing_ok=True)
+    try:
+        log_path.symlink_to(log_path)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unsupported here: {exc}")
+
+    proc = hook(home, "user-prompt", prompt("How does the billing service deploy?"))
+    assert proc.returncode == 0
+    assert f"#{fid}" in context(proc)
