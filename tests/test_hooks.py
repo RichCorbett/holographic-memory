@@ -60,7 +60,8 @@ def seed(home: Path, facts: list[tuple[str, list[str]]], config_text: str = "") 
         import json, sys
         sys.path.insert(0, sys.argv[1])
         from holomem.engine.store import MemoryStore
-        store = MemoryStore(sys.argv[2])
+        from holomem.memory import LocalTime
+        store = MemoryStore(sys.argv[2], tz=LocalTime())
         ids = [store.add_fact_status(text, entities=ents)[0] for text, ents in json.loads(sys.argv[3])]
         store.close()
         print(json.dumps(ids))
