@@ -358,6 +358,7 @@ class HistoryMixin:
             new = self._insert_version(f["fact_id"], f["content"], f["category"], f["tags"], valid_from=None,
                                        source={"via": "legacy"}, recorded_at=f["ts"], supersedes=f["version_id"])
             self._write("UPDATE fact_versions SET superseded_by = ? WHERE version_id = ?", (new, f["version_id"]))
+            self._drop_confirmations(f["fact_id"])
         self._write("UPDATE fact_versions SET tags = (SELECT tags FROM facts WHERE fact_id = fact_versions.fact_id), "
                     "category = (SELECT category FROM facts WHERE fact_id = fact_versions.fact_id) "
                     "WHERE status = 'current' AND EXISTS (SELECT 1 FROM facts f WHERE f.fact_id = fact_versions.fact_id "
