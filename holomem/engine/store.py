@@ -292,12 +292,16 @@ class MemoryStore(EntityMixin, HistoryMixin, ExperienceMixin):
         if not self._hrr_available:
             return
         sizes = (4 + 4 * self.hrr_dim, 8 * self.hrr_dim)
-        stale = self._conn.execute("SELECT fact_id, content FROM facts WHERE hrr_vector IS NULL OR LENGTH(hrr_vector) NOT IN (?, ?)",
-                                   sizes).fetchall()
-        if stale:
-            with self._tx():
-                for row in stale:
-                    self._compute_hrr_vector(row["fact_id"], row["content"])
+        if not self._one("SELECT 1 FROM facts WHERE hrr_vector IS NULL OR LENGTH(hrr_vector) NOT IN (?, ?) LIMIT 1",
+                         sizes):
+            return
+        with self._tx():
+            stale = self._conn.execute(
+                "SELECT fact_id, content FROM facts WHERE hrr_vector IS NULL OR LENGTH(hrr_vector) NOT IN (?, ?)",
+                sizes,
+            ).fetchall()
+            for row in stale:
+                self._compute_hrr_vector(row["fact_id"], row["content"])
 
     def _sync_hrr_dim(self) -> None:
         """Record hrr_dim; re-encode every vector when the configured dimension differs from the stored one."""
