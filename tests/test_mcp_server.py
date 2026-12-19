@@ -270,3 +270,126 @@ def test_memory_recall_with_broken_settings_is_silent(home):
         assert _recall(client, "How does the billing service deploy?") == ""
     finally:
         client.close()
+
+
+def test_failed_state_open_does_not_leak_store_refcount(home, monkeypatch):
+    """A3.6: transient State() failure in Server._tools() must close Memory and not leak MemoryStore._shared refs."""
+    from holomem import state as state_mod
+    from holomem.engine.store import MemoryStore
+    from holomem.mcp_server import Server
+
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    db_key = str((home / "memory_store.db").resolve())
+    real_state = state_mod.State
+
+    def _boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(state_mod, "State", _boom)
+    srv = Server("claude-code", cwd=str(home))
+    try:
+        _, err1 = srv._call("memory_search", {"query": "test"})
+        assert err1 is True
+        assert db_key not in MemoryStore._shared
+        assert srv.memory is None and srv.state is None and srv.tools is None
+
+        _, err2 = srv._call("memory_search", {"query": "test"})
+        assert err2 is True
+        assert db_key not in MemoryStore._shared
+
+        monkeypatch.setattr(state_mod, "State", real_state)
+        _, err3 = srv._call("memory_search", {"query": "test"})
+        assert err3 is False
+        assert MemoryStore._shared[db_key]["refs"] == 1
+    finally:
+        srv.close()
+    assert db_key not in MemoryStore._shared
+
+
+def test_failed_prune_closes_memory_and_state_without_leaking_refcount(home, monkeypatch):
+    """A3.6: a failure in prune() inside Server._tools() must close both State and Memory and leave no half-open tools."""
+    from holomem import journal as journal_mod
+    from holomem import state as state_mod
+    from holomem.engine.store import MemoryStore
+    from holomem.mcp_server import Server
+
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    db_key = str((home / "memory_store.db").resolve())
+    state_closes = 0
+    real_state_close = state_mod.State.close
+
+    def _tracked_close(self):
+        nonlocal state_closes
+        state_closes += 1
+        return real_state_close(self)
+
+    monkeypatch.setattr(state_mod.State, "close", _tracked_close)
+    real_prune = journal_mod.prune
+    monkeypatch.setattr(journal_mod, "prune", lambda _mem: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+
+    srv = Server("claude-code", cwd=str(home))
+    try:
+        _, err1 = srv._call("memory_search", {"query": "test"})
+        assert err1 is True
+        assert state_closes == 1
+        assert db_key not in MemoryStore._shared
+        assert srv.memory is None and srv.state is None and srv.tools is None
+
+        monkeypatch.setattr(journal_mod, "prune", real_prune)
+        _, err2 = srv._call("memory_search", {"query": "test"})
+        assert err2 is False
+        assert MemoryStore._shared[db_key]["refs"] == 1
+    finally:
+        srv.close()
+    assert db_key not in MemoryStore._shared
+
+
+def test_failed_tools_open_during_recall_does_not_leak_refcount(home, monkeypatch):
+    """A3.6: _recall() catching a State() failure must not leave an unclosed MemoryStore reference."""
+    from holomem import state as state_mod
+    from holomem.engine.store import MemoryStore
+    from holomem.mcp_server import Server
+
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    db_key = str((home / "memory_store.db").resolve())
+    monkeypatch.setattr(state_mod, "State", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+
+    srv = Server("claude-code", cwd=str(home))
+    try:
+        assert srv._recall({"prompt": "How does the billing service deploy?"}) == ""
+        assert db_key not in MemoryStore._shared
+        assert srv.memory is None and srv.state is None and srv.tools is None
+    finally:
+        srv.close()
+    assert db_key not in MemoryStore._shared
+
+
+def test_server_close_still_closes_state_when_memory_close_raises(home, monkeypatch):
+    """Server._close() must still close State and clear references if Memory.close() raises."""
+    from holomem.mcp_server import Server
+
+    monkeypatch.setenv("HOLOMEM_HOME", str(home))
+    srv = Server("claude-code", cwd=str(home))
+    _, err = srv._call("memory_search", {"query": "test"})
+    assert err is False
+    real_mem = srv.memory
+    real_state = srv.state
+    assert real_mem is not None and real_state is not None
+    state_closed = False
+    real_state_close = real_state.close
+
+    def _tracked_state_close():
+        nonlocal state_closed
+        state_closed = True
+        return real_state_close()
+
+    monkeypatch.setattr(real_state, "close", _tracked_state_close)
+    monkeypatch.setattr(real_mem, "close", lambda: (_ for _ in ()).throw(RuntimeError("close boom")))
+    try:
+        with pytest.raises(RuntimeError, match="close boom"):
+            srv.close()
+        assert state_closed is True
+        assert srv.memory is None and srv.state is None and srv.tools is None
+    finally:
+        monkeypatch.undo()
+        real_mem.close()

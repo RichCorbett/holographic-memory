@@ -75,16 +75,26 @@ class Server:
             finally:
                 state.close()
         if self.tools is None:
-            self.memory = open_memory(self.cfg, self.ctx)
-            if self.memory is None:
+            memory = open_memory(self.cfg, self.ctx)
+            if memory is None:
                 return None
-            from .state import State
+            state = None
+            try:
+                from .state import State
 
-            self.state = State(self.cfg.state_path)
-            self.tools = Tools(self.memory, self.ctx, self.state)
-            from .journal import prune
+                state = State(self.cfg.state_path)
+                tools = Tools(memory, self.ctx, state)
+                from .journal import prune
 
-            prune(self.memory)
+                prune(memory)
+            except BaseException:
+                try:
+                    if state is not None:
+                        state.close()
+                finally:
+                    memory.close()
+                raise
+            self.memory, self.state, self.tools = memory, state, tools
         return self.tools
 
     def start_vectors(self) -> None:
@@ -149,10 +159,14 @@ class Server:
             self._close()
 
     def _close(self) -> None:
-        if self.memory is not None:
-            self.memory.close()
-        if self.state is not None:
-            self.state.close()
+        memory, state = self.memory, self.state
+        self.tools = self.memory = self.state = None
+        try:
+            if memory is not None:
+                memory.close()
+        finally:
+            if state is not None:
+                state.close()
 
     def handle(self, message: dict) -> dict | None:
         """The response to one JSON-RPC message, None for a notification."""
