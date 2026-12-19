@@ -134,7 +134,8 @@ class State:
             with _waiting(self._conn, wait), self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.executemany("INSERT INTO recalled (session, fact_id, rev, turn) VALUES (?, ?, ?, ?) "
-                                       "ON CONFLICT(session, fact_id, rev) DO UPDATE SET turn = excluded.turn", rows)
+                                       "ON CONFLICT(session, fact_id, rev) DO UPDATE SET "
+                                       "turn = MAX(recalled.turn, excluded.turn)", rows)
                 self._conn.execute("DELETE FROM recalled WHERE session = ? AND rowid NOT IN (SELECT rowid FROM "
                                    "recalled WHERE session = ? ORDER BY turn DESC LIMIT ?)",
                                    (session, session, _KEEP_FACTS))
@@ -226,10 +227,19 @@ class State:
                                                      (db, before)) if r[0] not in alive]
             self._conn.executemany("DELETE FROM attempts WHERE attempt_id = ?", [(a,) for a in gone])
 
-    def forget_fact(self, fact_id: int) -> None:
-        """A forgotten fact leaves no trace here either (its text hash)."""
+    def forget_fact(self, fact_id: int, *, db: str | None = None) -> None:
+        """A forgotten fact leaves no trace here either (its text hash). Scoped to *db* when given so forgetting a
+        fact in one project store does not clear another store's repeat history for the same numeric id."""
         with self._conn:
-            self._conn.execute("DELETE FROM recalled WHERE fact_id = ?", (fact_id,))
+            self._conn.execute("BEGIN IMMEDIATE")
+            if db is None:
+                self._conn.execute("DELETE FROM recalled WHERE fact_id = ?", (fact_id,))
+            else:
+                suffix = f"|{db}"
+                self._conn.execute(
+                    "DELETE FROM recalled WHERE fact_id = ? AND length(session) >= ? AND substr(session, -?) = ?",
+                    (fact_id, len(suffix), len(suffix), suffix),
+                )
 
     def _prune(self, now: float) -> None:
         cutoff = now - _KEEP_DAYS * 86400
