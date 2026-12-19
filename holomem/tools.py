@@ -605,10 +605,19 @@ class Tools:
             result = dict(self.store.forget_fact(fact_id))
         if result.get("scrub") == "pending":  # a rewrite cannot run inside the conditional transaction: now
             result["scrub"] = "done" if self.store.scrub() else "pending"
-        for gone in (fact_id, *result.get("merged_copies", ())):
+        gone_ids = (fact_id, *result.get("merged_copies", ()))
+        for gone in gone_ids:
             self.retriever.drop_cached(gone)
-            if self.state is not None:
-                self.state.forget_fact(gone)
+        if self.state is not None:
+            db = str(self.memory.path)
+            warned = False
+            for gone in gone_ids:
+                try:
+                    self.state.forget_fact(gone, db=db)
+                except Exception as exc:  # noqa: BLE001 - deletion already committed; do not fail post-commit
+                    if not warned:
+                        logger.warning("holomem: repeat history not cleared after a forget (%s)", type(exc).__name__)
+                        warned = True
         try:  # the engine's triggers took the attempts that offered it: their links go too
             journal.forget_links(self.memory, self.state)
         except Exception as exc:  # noqa: BLE001 - a stale link only makes explain say not_recorded

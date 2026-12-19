@@ -32,6 +32,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (session TEXT PRIMARY KEY, turn INTEGER NOT NULL, touched REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS recalled (
     session TEXT NOT NULL, fact_id INTEGER NOT NULL, rev TEXT NOT NULL, turn INTEGER NOT NULL,
+    db TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session, fact_id, rev));
 CREATE TABLE IF NOT EXISTS backoff (
     name TEXT PRIMARY KEY, until REAL NOT NULL, pause REAL NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
@@ -81,6 +82,26 @@ class State:
             # runner); a state.db that has its tables is only read, and waits for no other process's write lock
             self._conn.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
         self._move_pauses()
+        self._migrate_recalled_db()
+
+    def _migrate_recalled_db(self) -> None:
+        """Add the explicit db column to an existing recalled table and best-effort backfill from session."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(recalled)")}
+        if "db" in cols:
+            return
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(recalled)")}
+            if "db" in cols:
+                return
+            self._conn.execute("ALTER TABLE recalled ADD COLUMN db TEXT NOT NULL DEFAULT ''")
+            rows = [
+                (parts[2], s)
+                for (s,) in self._conn.execute("SELECT DISTINCT session FROM recalled WHERE db = ''")
+                if (parts := s.split("|", 2)) and len(parts) == 3
+            ]
+            if rows:
+                self._conn.executemany("UPDATE recalled SET db = ? WHERE session = ? AND db = ''", rows)
 
     def _move_pauses(self) -> None:
         """The embeddings pause of a state.db written before ``backoff``: moved over. The old table stays (empty): a
@@ -124,17 +145,24 @@ class State:
         rows = self._conn.execute("SELECT fact_id, rev, turn FROM recalled WHERE session = ?", (session,))
         return {(fact_id, rev): turn for fact_id, rev, turn in rows}
 
-    def remember(self, session: str, revisions, turn: int, wait: float | None = None) -> bool:
+    def remember(self, session: str, revisions, turn: int, wait: float | None = None, *, db: str | None = None) -> bool:
         """The revisions recalled at *turn* (the repeat window). False when another process held state.db past *wait*
         seconds: not written, and they may come again before their time."""
-        rows = [(session, fact_id, rev, turn) for fact_id, rev in revisions]
+        if db is None:
+            parts = session.split("|", 2)
+            store_db = parts[2] if len(parts) == 3 else ""
+        else:
+            store_db = str(db)
+        rows = [(session, fact_id, rev, turn, store_db) for fact_id, rev in revisions]
         if not rows:
             return True
         try:
             with _waiting(self._conn, wait), self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                self._conn.executemany("INSERT INTO recalled (session, fact_id, rev, turn) VALUES (?, ?, ?, ?) "
-                                       "ON CONFLICT(session, fact_id, rev) DO UPDATE SET turn = excluded.turn", rows)
+                self._conn.executemany("INSERT INTO recalled (session, fact_id, rev, turn, db) VALUES (?, ?, ?, ?, ?) "
+                                       "ON CONFLICT(session, fact_id, rev) DO UPDATE SET "
+                                       "turn = MAX(recalled.turn, excluded.turn), "
+                                       "db = CASE WHEN excluded.db != '' THEN excluded.db ELSE recalled.db END", rows)
                 self._conn.execute("DELETE FROM recalled WHERE session = ? AND rowid NOT IN (SELECT rowid FROM "
                                    "recalled WHERE session = ? ORDER BY turn DESC LIMIT ?)",
                                    (session, session, _KEEP_FACTS))
@@ -226,10 +254,14 @@ class State:
                                                      (db, before)) if r[0] not in alive]
             self._conn.executemany("DELETE FROM attempts WHERE attempt_id = ?", [(a,) for a in gone])
 
-    def forget_fact(self, fact_id: int) -> None:
-        """A forgotten fact leaves no trace here either (its text hash)."""
+    def forget_fact(self, fact_id: int, *, db: str | None = None) -> None:
+        """A forgotten fact leaves no trace here either (its text hash). Scoped to *db* when given."""
         with self._conn:
-            self._conn.execute("DELETE FROM recalled WHERE fact_id = ?", (fact_id,))
+            self._conn.execute("BEGIN IMMEDIATE")
+            if db is None:
+                self._conn.execute("DELETE FROM recalled WHERE fact_id = ?", (fact_id,))
+            else:
+                self._conn.execute("DELETE FROM recalled WHERE fact_id = ? AND db = ?", (fact_id, str(db)))
 
     def _prune(self, now: float) -> None:
         cutoff = now - _KEEP_DAYS * 86400

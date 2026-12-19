@@ -337,7 +337,8 @@ def recall(memory: Memory, state: State, ctx: Context, prompt: str, budget: Budg
             return ""
     # only what goes in counts as recalled; bookkeeping: another process holding state.db costs the repeat window
     if not state.remember(session, [revision(f) for f in fresh], turn,
-                          wait=max(0.0, min(_REMEMBER_WAIT, budget.left() - _REMEMBER_SPARE))):
+                          wait=max(0.0, min(_REMEMBER_WAIT, budget.left() - _REMEMBER_SPARE)),
+                          db=str(memory.path)):
         logger.warning("holomem: recalled facts not noted (state.db busy); they may repeat before their time")
     try:  # without waiting on another process's write lock (busy timeout 0): a busy store loses a count, never the
         store.add_retrieval_counts({f["fact_id"]: 1 for f in fresh})  # recall (record_retrievals waited 10 s)
